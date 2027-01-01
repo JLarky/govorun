@@ -420,6 +420,11 @@ test "the skill is a SKILL.md with front matter and the binary's path" {
     assert text.contains("```\n/opt/govorun/tts\n```")
     assert text.contains("tts speak --text \"...\" --html --output")
     assert text.contains("only\nfull-access threads may pass a path")
+    assert text.contains("It has no `--language` flag")
+    assert text.contains("to both `html_preview` and\n  `html_render`, but only if your harness")
+    assert text.contains("Never retype the page yourself")
+    assert text.contains("`height` set to that\n   `contentHeight`")
+    assert !text.contains("ToolSearch `select") || text.contains("other harnesses")
     assert skill_text("/my apps/tts").contains("```\n'/my apps/tts'\n```")
 }
 
