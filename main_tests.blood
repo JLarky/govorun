@@ -1,0 +1,128 @@
+namespace govorun
+
+fn parse_speak(args: Vec<str>) -> SpeakArgs fails { cli.Usage } {
+    match cli.parse<Tts>(args)? {
+        .Speak(a) => a,
+        .Run(a) => a,
+        _ => fail cli.refuse("not a speak command"),
+    }
+}
+
+fn voices_args(args: Vec<str>) -> VoicesArgs fails { cli.Usage } {
+    let all: Vec<str> = ["voices"]
+    for x in args { all.push(x.clone()) }
+    match cli.parse<Tts>(all)? {
+        .Voices(a) => a,
+        _ => fail cli.refuse("not voices"),
+    }
+}
+
+fn usage_code(args: Vec<str>) -> u8 {
+    let r = try cli.parse<Tts>(args)
+    match r {
+        .Ok(_) => 0,
+        .Err(u) => u.code,
+    }
+}
+
+test "speak defaults match reference" {
+    let a = parse_speak(["speak", "--text", "hi"])?
+    assert a.voice == "default"
+    assert a.language == "en"
+    assert a.format == "mp3"
+    assert a.speed.value == 100
+    assert a.timeout_secs == 120
+    assert !a.stream
+    assert !a.buffered_stdout
+}
+
+test "speak flags accepted at top level" {
+    let a = parse_speak(["--text", "hi", "--voice", "v1", "--voice2", "v2", "--voice-prefix", "A: ", "--voice-prefix2", "B: ", "--speed", "200", "--stream"])?
+    assert a.voice == "v1"
+    assert a.speed.value == 200
+    assert a.stream
+}
+
+test "help exits 0" {
+    assert usage_code(["--help"]) == 0
+    assert usage_code(["speak", "--help"]) == 0
+    assert usage_code(["voices", "-h"]) == 0
+    assert usage_code(["synthesize-script", "--help"]) == 0
+}
+
+test "bad speed fails" {
+    assert usage_code(["speak", "--text", "hi", "--speed", "0"]) == 2
+    assert usage_code(["speak", "--text", "hi", "--speed", "201"]) == 2
+    assert usage_code(["speak", "--text", "hi", "--speed", "fast"]) == 2
+    assert usage_code(["speak", "--text", "hi", "--speed", "1"]) == 0
+}
+
+test "unknown flag and missing value fail" {
+    assert usage_code(["speak", "--bogus"]) == 2
+    assert usage_code(["--bogus"]) == 2
+    assert usage_code(["speak", "--text"]) == 2
+}
+
+test "text and text-stdin conflict" {
+    assert usage_code(["speak", "--text", "a", "--text-stdin"]) == 2
+}
+
+test "synthesize-script defaults and required args" {
+    let t = cli.parse<Tts>(["synthesize-script", "--script", "s.txt", "--speaker", "Ann=v1", "--speaker", "Bob=v2", "--output", "o.mp3"])?
+    let .SynthesizeScript(a) = t else { assert false; return }
+    assert a.chunk_size == 1200
+    assert a.timeout_secs == 300
+    assert a.speed.value == 100
+    assert a.language == "en"
+    assert a.format == "mp3"
+    assert a.concurrency.is_none()
+    assert a.speaker.len() == 2
+    assert a.speaker[1].name == "Bob"
+    assert a.speaker[1].voice == "v2"
+    assert usage_code(["synthesize-script", "--speaker", "A=v", "--output", "o"]) == 2
+    assert usage_code(["synthesize-script", "--script", "s", "--speaker", "A=v"]) == 2
+    assert usage_code(["synthesize-script", "--script", "s", "--speaker", "novoice", "--output", "o"]) == 2
+}
+
+test "voices gender filter" {
+    let out = voices_text(voices_args(["--gender", "F"])?)
+    assert out.contains("en-us-aria\t")
+    assert out.contains("en-gb-elsie\t")
+    assert !out.contains("\tM\t")
+    assert !out.contains("\tN\t")
+    let two = voices_text(voices_args(["--gender", "M", "--gender", "N"])?)
+    assert !two.contains("\tF\t")
+    assert two.lines().len() == 4
+}
+
+test "voices search filter" {
+    let out = voices_text(voices_args(["--search", "OLIV"])?)
+    assert out == "en-gb-oliver\tOliver\tM\tbritish\tdeep\t-\n"
+    assert voices_text(voices_args(["--search", "zzz"])?) == ""
+}
+
+test "voices accent tone and new picks filters" {
+    assert voices_text(voices_args(["--accent", "british", "--tone", "bright"])?).lines().len() == 1
+    assert voices_text(voices_args(["--new-picks-only"])?).lines().len() == 3
+    assert voices_text(voices_args([])?).lines().len() == 6
+}
+
+test "default output path uses format" {
+    assert default_output("mp3") == "tts-output.mp3"
+    assert default_output("wav") == "tts-output.wav"
+}
+
+fn usage_message(args: Vec<str>) -> str {
+    match try cli.parse<Tts>(args) {
+        .Ok(_) => "",
+        .Err(u) => u.message,
+    }
+}
+
+test "help and errors name the program tts" {
+    assert PROG == "tts"
+    assert usage_message(["--help"]).contains("Usage: tts [OPTIONS] [COMMAND]")
+    assert usage_message(["speak", "--help"]).contains("Usage: tts speak [OPTIONS]")
+    assert usage_message(["speak", "--bogus"]).contains("Usage: tts speak [OPTIONS]")
+    assert !usage_message(["--help"]).contains("govorun")
+}

@@ -1,0 +1,276 @@
+namespace govorun
+
+/// Text-to-speech CLI
+@derive(cli.Command)
+@cli.Command(name: "tts")
+pub enum Tts {
+    @cli.Command(root: true)
+    Run(SpeakArgs),
+    /// Synthesize text directly
+    Speak(SpeakArgs),
+    /// Multi-speaker script file
+    SynthesizeScript(ScriptArgs),
+    /// List eligible system voices as tab-separated rows
+    Voices(VoicesArgs),
+}
+
+@derive(cli.Command)
+pub struct SpeakArgs {
+    /// Text to synthesize
+    text: Option<str>,
+    /// Read text from stdin instead of argv
+    @cli.Command(conflicts: "text")
+    text_stdin: bool,
+    /// Primary voice ID
+    @cli.Command(default: "default")
+    voice: str,
+    /// Secondary voice ID for multi-speaker dialogue
+    voice2: Option<str>,
+    /// Primary voice prefix, e.g. "Speaker 1: "
+    voice_prefix: Option<str>,
+    /// Secondary voice prefix
+    voice_prefix2: Option<str>,
+    /// Language code
+    @cli.Command(default: "en")
+    language: str,
+    /// Output format
+    @cli.Command(default: "mp3")
+    format: str,
+    /// Speech speed from 1-200
+    @cli.Command(default: "100")
+    speed: Speed,
+    /// Output file path
+    output: Option<str>,
+    /// Stream raw audio bytes to stdout instead of writing a file
+    stream: bool,
+    /// Buffer and validate before writing raw bytes to stdout
+    buffered_stdout: bool,
+    /// HTTP timeout in seconds
+    @cli.Command(default: "120")
+    timeout_secs: u64,
+}
+
+@derive(cli.Command)
+pub struct ScriptArgs {
+    /// Script file
+    script: str,
+    /// Speaker mapping, repeatable
+    @cli.Command(value_name: "Name=voice_id")
+    speaker: Vec<Speaker>,
+    /// Output file path
+    output: str,
+    /// Maximum characters per synthesis chunk
+    @cli.Command(value_name: "N", default: "1200")
+    chunk_size: u64,
+    /// Parallel synthesis requests
+    @cli.Command(value_name: "N")
+    concurrency: Option<u64>,
+    /// Output format
+    @cli.Command(default: "mp3")
+    format: str,
+    /// Speech speed
+    @cli.Command(value_name: "1-200", default: "100")
+    speed: Speed,
+    /// HTTP timeout in seconds
+    @cli.Command(value_name: "N", default: "300")
+    timeout_secs: u64,
+    /// Language code
+    @cli.Command(value_name: "CODE", default: "en")
+    language: str,
+}
+
+@derive(cli.Command)
+pub struct VoicesArgs {
+    /// Filter by gender, repeatable
+    @cli.Command(value_name: "M|F|N")
+    gender: Vec<Gender>,
+    /// Filter by accent, repeatable
+    accent: Vec<str>,
+    /// Filter by tone, repeatable
+    tone: Vec<str>,
+    /// Case-insensitive substring match on id or name
+    search: Option<str>,
+    /// Only show new picks
+    new_picks_only: bool,
+}
+
+/// Speech speed, 1..=200.
+@derive(Copy)
+pub struct Speed { value: u64 }
+
+impl cli.Value for Speed {
+    fn kind() -> cli.Kind { cli.Kind.One }
+    fn read(move texts: Vec<str>) -> Speed fails { cli.ValueError } {
+        let text = texts[texts.len() - 1].clone()
+        let n = cli.read_u64(text)?
+        if n < 1 || n > 200 {
+            fail cli.ValueError { text: text, expected: "1..=200", detail: "$n is not in 1..=200" }
+        }
+        Speed { value: n }
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
+/// `Name=voice_id` speaker mapping.
+pub struct Speaker { name: str, voice: str }
+
+impl cli.Value for Speaker {
+    fn kind() -> cli.Kind { cli.Kind.One }
+    fn read(move texts: Vec<str>) -> Speaker fails { cli.ValueError } {
+        let text = texts[texts.len() - 1].clone()
+        let at = text.find("=") catch {
+            NotFound { .. } => fail cli.ValueError { text: text, expected: "Name=voice_id", detail: "expected Name=voice_id" },
+        }
+        let name = text[0..at].clone()
+        let voice = text[at + 1..text.len()].clone()
+        if name.is_empty() || voice.is_empty() {
+            fail cli.ValueError { text: text, expected: "Name=voice_id", detail: "expected Name=voice_id" }
+        }
+        Speaker { name: name, voice: voice }
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
+@derive(Copy, Eq, cli.Value)
+pub enum Gender {
+    @cli.Value(name: "M", alias: "m")
+    M,
+    @cli.Value(name: "F", alias: "f")
+    F,
+    @cli.Value(name: "N", alias: "n")
+    N,
+}
+
+/// Default output path when `speak` gets neither `--output` nor `--stream`.
+pub fn default_output(format: str) -> str {
+    "tts-output.$format"
+}
+
+/// Program name shown in help, usage and errors (the `Tts` header name).
+pub const PROG: str = "tts"
+
+/// A refusal in the same clap-style block `cli.report` prints; exit code 2.
+fn usage_error(msg: str, usage: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("error: $msg\n\nUsage: $PROG$usage\n\nFor more information, try '--help'.")
+    2
+}
+
+/// Creates or truncates `path` to 0 bytes (the mock audio); exit code 1 with a message on failure.
+fn write_empty(path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    try {
+        std.sys.Fs.write(path, [])?
+        0
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("error: could not write output file '$path': ${std.text.show(kind)}")
+            1
+        },
+    }
+}
+
+/// Mock `speak`: validates input, then writes a 0-byte file (or 0 bytes to stdout).
+pub fn speak(a: SpeakArgs, usage: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = if a.text_stdin {
+        std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+    } else if a.text is .Some(t) {
+        t.clone()
+    } else {
+        return usage_error("the following required arguments were not provided:\n  <--text <TEXT>|--text-stdin>", usage)
+    }
+    if text.trim().is_empty() {
+        return usage_error("text is empty", usage)
+    }
+    if a.stream || a.buffered_stdout {
+        // Mock audio: zero bytes of raw audio on stdout.
+        return 0
+    }
+    let path = if a.output is .Some(p) { p.clone() } else { default_output(a.format) }
+    write_empty(path)
+}
+
+/// Mock `synthesize-script`: checks the script and speakers, then writes a 0-byte file.
+pub fn synthesize_script(a: ScriptArgs, usage: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if a.speaker.is_empty() {
+        return usage_error("the following required arguments were not provided:\n  --speaker <Name=voice_id>", usage)
+    }
+    let readable = std.sys.Fs.exists(a.script) ?? false
+    if !readable {
+        std.sys.Stdio.eprintln("error: script file not found: ${a.script}")
+        return 1
+    }
+    write_empty(a.output)
+}
+
+/// One row of the mock voice catalog.
+pub struct Voice { id: str, name: str, gender: Gender, accent: str, tone: str, new_pick: bool }
+
+/// The built-in mock catalog (fake voices; no system voices are queried).
+pub fn catalog() -> Vec<Voice> {
+    [
+        Voice { id: "en-us-aria", name: "Aria", gender: Gender.F, accent: "american", tone: "warm", new_pick: false },
+        Voice { id: "en-us-miles", name: "Miles", gender: Gender.M, accent: "american", tone: "calm", new_pick: true },
+        Voice { id: "en-gb-elsie", name: "Elsie", gender: Gender.F, accent: "british", tone: "bright", new_pick: true },
+        Voice { id: "en-gb-oliver", name: "Oliver", gender: Gender.M, accent: "british", tone: "deep", new_pick: false },
+        Voice { id: "en-au-river", name: "River", gender: Gender.N, accent: "australian", tone: "calm", new_pick: true },
+        Voice { id: "ru-ru-govorun", name: "Govorun", gender: Gender.N, accent: "russian", tone: "playful", new_pick: false },
+    ]
+}
+
+fn gender_code(g: Gender) -> str {
+    match g {
+        .M => "M",
+        .F => "F",
+        .N => "N",
+    }
+}
+
+fn any_eq_ci(xs: Vec<str>, s: str) -> bool {
+    if xs.is_empty() { return true }
+    for x in xs {
+        if std.text.eq_ignore_ascii_case(x, s) { return true }
+    }
+    false
+}
+
+/// Whether `v` passes every filter in `a`.
+pub fn voice_matches(v: Voice, a: VoicesArgs) -> bool {
+    if !a.gender.is_empty() && !a.gender.contains(v.gender) { return false }
+    if !any_eq_ci(a.accent, v.accent) { return false }
+    if !any_eq_ci(a.tone, v.tone) { return false }
+    if a.new_picks_only && !v.new_pick { return false }
+    if a.search is .Some(q) {
+        let needle = std.text.ascii_lower_str(q)
+        let hay = std.text.ascii_lower_str("${v.id} ${v.name} ${v.accent} ${v.tone}")
+        if !hay.contains(needle) { return false }
+    }
+    true
+}
+
+/// Tab-separated rows: id, name, gender, accent, tone, new_pick.
+pub fn voices_text(a: VoicesArgs) -> str {
+    let out = ""
+    for v in catalog() {
+        if voice_matches(v, a) {
+            let np = if v.new_pick { "new" } else { "-" }
+            out.push("${v.id}\t${v.name}\t${gender_code(v.gender)}\t${v.accent}\t${v.tone}\t$np\n")
+        }
+    }
+    out
+}
+
+/// Parses argv as `tts` (name fixed by the `Tts` header, not the executable's file name).
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let t = match try cli.parse<Tts>(std.os.args()) {
+        .Ok(t) => t,
+        .Err(u) => return cli.report(u),
+    }
+    match t {
+        .Run(a) => speak(a, " [OPTIONS] [COMMAND]")?,
+        .Speak(a) => speak(a, " speak [OPTIONS]")?,
+        .SynthesizeScript(a) => synthesize_script(a, " synthesize-script [OPTIONS] --script <SCRIPT> --speaker <Name=voice_id> --output <OUTPUT>"),
+        .Voices(a) => {
+            std.sys.Stdio.write_out(voices_text(a))?
+            0
+        },
+    }
+}
