@@ -66,7 +66,8 @@ so run it from the checkout or symlink it. To use a venv somewhere else, pass th
 ## Build and run
 
 ```sh
-export PATH="$HOME/.blood/bin:$PATH" BLOOD_CC=clang-20
+export PATH="$HOME/.blood/bin:$PATH"
+# export BLOOD_CC=clang-20   # only if plain `clang` is not on PATH (use your version)
 blood check               # type-check
 blood lint                # lint
 blood test                # unit and whole-command tests, offline, well under a second
