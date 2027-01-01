@@ -200,8 +200,8 @@ fn deliver(jobs: Vec<Job>, rate: str, width: u64, timeout_secs: u64, format: str
     }
 }
 
-/// With `page`, the audio is wrapped in a self-contained HTML page (see html.blood) before it
-/// goes to the sink.
+/// With `page`, the audio is wrapped in a self-contained HTML page (see html.blood), with each
+/// sentence's place in the track (see timing.blood), before it goes to the sink.
 fn produce(jobs: Vec<Job>, rate: str, width: u64, timeout_secs: u64, format: str, sink: Sink, page: Option<PageInfo>) -> u8 needs { Speech, Transcoder, std.sys.Fs, std.sys.Stdio } fails { EngineError } {
     if sink is .Stream {
         if format == "mp3" {
@@ -216,9 +216,15 @@ fn produce(jobs: Vec<Job>, rate: str, width: u64, timeout_secs: u64, format: str
         JobFailure { index, detail, timed_out } => fail explain_failure(jobs[index].voice, detail, timed_out, timeout_secs),
         _ => ?,
     }
-    let mp3 = join_clips(jobs, clips)?
+    let parts: Vec<Vec<u8>> = []
+    let cues: Vec<Vec<Cue>> = []
+    for c in clips {
+        parts.push(c.audio.clone())
+        cues.push(c.cues.clone())
+    }
+    let mp3 = join_clips(jobs, parts)?
     let converted = if format == "mp3" { mp3 } else { Transcoder.convert(mp3, format)? }
-    let audio = if page is .Some(info) { std.bytes.of_str(audio_page(converted, format, info)) } else { converted }
+    let audio = if page is .Some(info) { std.bytes.of_str(audio_page(converted, format, info, timeline(jobs, parts, cues))) } else { converted }
     match sink {
         .File(path) => {
             std.sys.Fs.write_atomic(path, audio) catch {
@@ -295,7 +301,7 @@ pub fn speak(a: SpeakArgs) -> u8 needs { Speech, Transcoder, std.sys.Fs, std.sys
     }
     if turns.is_empty() { return fail_msg("text is empty") }
     let jobs: Vec<Job> = []
-    for t in turns { jobs.push(Job { text: t.text.clone(), voice: t.voice.clone() }) }
+    for t in turns { jobs.push(Job { text: t.text.clone(), voice: t.voice.clone(), speaker: t.speaker.clone() }) }
     let sink = if a.buffered_stdout {
         Sink.Buffered
     } else if a.stream {
@@ -312,7 +318,7 @@ pub fn speak(a: SpeakArgs) -> u8 needs { Speech, Transcoder, std.sys.Fs, std.sys
         facts.push("voice ${std.text.join(used, ", ")}")
         facts.push("speed ${a.speed}")
         facts.push(a.format.clone())
-        .Some(PageInfo { title: page_title(text, 60), text: text.trim(), facts: facts })
+        .Some(PageInfo { title: page_title(text, 60), facts: facts })
     } else {
         .None
     }
@@ -349,13 +355,13 @@ pub fn synthesize_script(a: ScriptArgs) -> u8 needs { Speech, Transcoder, std.sy
     let jobs: Vec<Job> = []
     for t in turns {
         for chunk in split_text(t.text, a.chunk_size) {
-            jobs.push(Job { text: chunk.clone(), voice: t.voice.clone() })
+            jobs.push(Job { text: chunk.clone(), voice: t.voice.clone(), speaker: t.speaker.clone() })
         }
     }
     let page: Option<PageInfo> = if a.html {
         let cast: Vec<str> = []
         for i in 0..names.len() { cast.push("${names[i]}=${voices[i]}") }
-        .Some(PageInfo { title: std.path.file_name(a.script) ?? a.script.clone(), text: script.trim(), facts: ["speakers ${std.text.join(cast, ", ")}", "speed ${a.speed}", a.format.clone()] })
+        .Some(PageInfo { title: std.path.file_name(a.script) ?? a.script.clone(), facts: ["speakers ${std.text.join(cast, ", ")}", "speed ${a.speed}", a.format.clone()] })
     } else {
         .None
     }

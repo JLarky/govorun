@@ -42,6 +42,7 @@ echo "  catalog: $rows voices"
 
 # 2. A good call: exit code, output on stdout/stderr, and the audio's shape.
 SAMPLE="The quick brown fox jumps over the lazy dog near the quiet river bank."
+SAMPLE2="Govorun turns text into speech. It reads every sentence aloud."
 printf '%s' "$SAMPLE" > "$NEW/ok.txt"
 "$EDGE" --file "$NEW/ok.txt" --voice en-US-EmmaMultilingualNeural --rate=+0% --no-progress \
   --write-media "$NEW/ok.mp3" > "$NEW/ok.out" 2> "$NEW/ok.err" || die "a good call failed: $(last_line "$NEW/ok.err")"
@@ -60,10 +61,20 @@ ID3=no
   --write-media "$NEW/fast.mp3" 2> "$NEW/fast.err" || die "a +50% call failed: $(last_line "$NEW/fast.err")"
 ratio=$(awk -v a="$duration" -v b="$(format_field "$NEW/fast.mp3" duration)" 'BEGIN { printf "%.2f", a / b }')
 awk -v r="$ratio" 'BEGIN { exit !(r > 1.2 && r < 1.8) }' || die "--rate=+50% made audio $ratio times shorter, not ~1.5; update the fake's timing"
+# Sentence timings: --write-subtitles writes SRT with one cue per sentence, which the binary's
+# parse_srt reads and the fake imitates (starting at the recorded first offset).
+printf '%s' "$SAMPLE2" > "$NEW/two.txt"
+"$EDGE" --file "$NEW/two.txt" --voice en-US-EmmaMultilingualNeural --rate=+0% --no-progress \
+  --write-media "$NEW/two.mp3" --write-subtitles "$NEW/two.srt" 2> "$NEW/two.err" || die "a call with subtitles failed: $(last_line "$NEW/two.err")"
+cues=$(grep -cE '^[0-9]{2}:[0-9]{2}:[0-9]{2},[0-9]{3} --> [0-9]{2}:[0-9]{2}:[0-9]{2},[0-9]{3}$' "$NEW/two.srt" || true)
+[ "$cues" -eq 2 ] || die "subtitles for two sentences have $cues cues, not 2; update parse_srt and the fake: $(cat "$NEW/two.srt")"
+grep -qxF "${SAMPLE2#*. }" "$NEW/two.srt" || die "subtitles no longer hold one sentence per cue: $(cat "$NEW/two.srt")"
+SRT_FIRST_MS=$(awk -F'[:, ]' '/-->/ { print (($1 * 60 + $2) * 60 + $3) * 1000 + $4; exit }' "$NEW/two.srt")
 # Streaming: without --write-media, stdout is the MP3.
 "$EDGE" --file "$NEW/ok.txt" --voice en-US-EmmaMultilingualNeural --rate=+0% --no-progress \
   > "$NEW/stream.mp3" 2> "$NEW/stream.err" || die "a streaming call failed: $(last_line "$NEW/stream.err")"
 [ "$(format_field "$NEW/stream.mp3" format_name)" = mp3 ] && [ ! -s "$NEW/stream.err" ] || die "streaming no longer gives clean MP3 on stdout"
+echo "  subtitles: $cues cues for two sentences, first at ${SRT_FIRST_MS} ms"
 echo "  good call: ${SAMPLE_RATE} Hz, ${CHANNELS} channel(s), ${BIT_RATE} bit/s, ID3 $ID3, ${SECONDS_PER_WORD} s/word, +50% is ${ratio}x shorter"
 
 # 3. A well-formed voice Edge does not have.
@@ -122,6 +133,7 @@ echo "  voice pattern: $VOICE_ERE"
   echo "BIT_RATE=$BIT_RATE"
   echo "ID3=$ID3"
   echo "SECONDS_PER_WORD=$SECONDS_PER_WORD"
+  echo "SRT_FIRST_MS=$SRT_FIRST_MS"
 } > "$NEW/edge-tts.env"
 
 mkdir -p "$OUT"

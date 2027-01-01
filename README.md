@@ -230,15 +230,30 @@ exits 1 with the supported list. The name is case-sensitive (`mp3`, not `MP3`).
 ## HTML output (`--html`)
 
 `--html` (on `speak` and `synthesize-script`) writes one self-contained HTML page instead of raw
-audio: an `<audio>` player with the audio embedded as a base64 `data:` URI (in `--format`), the
-title, the spoken text or script, and the voice, speed, format and size. It loads nothing from
-the network, so it opens from disk, can be mailed, or shown by tools that render HTML inline.
+audio. It loads nothing from the network, so it opens from disk, can be mailed, or shown by
+tools that render HTML inline. The page has:
+
+- a player for one track, embedded as a base64 `data:` URI (in `--format`): play/pause, a
+  timeline to click, playback speed (1×, 1.25×, 1.5×, 2×, 0.75×) and a download button;
+- the title, voice(s), speed, format, sentence count and length;
+- a read-only strip of the text, 120 px tall, that follows playback and highlights the sentence
+  being spoken;
+- **Show text**: the whole text in a modal `<dialog>` with its own play/pause. Click a sentence to
+  play from there. Script and dialogue pages name the speaker at each turn;
+- keys: space play/pause, ← → 5 s, `[` `]` previous/next sentence.
+
+Sentence timings come from edge-tts (`--write-subtitles`, one SRT cue per sentence, relative to
+its chunk). Each chunk's start in the joined track is the length of the chunks before it,
+counted from their MP3 frames (`timing.blood`), so the marks stay exact over long tracks.
 
 - `speak --html` writes `tts-output.html` unless `--output` is given; with `--buffered-stdout`
   the page goes to stdout. `--html` with `--stream` is a usage error (exit 2).
 - Text from the input is HTML-escaped. Colours follow the host page's CSS variables when present
-  (`--foreground`, `--muted-foreground`, `--font-sans`, `--font-mono`), else the browser's light
-  or dark scheme.
+  (`--foreground`, `--muted-foreground`, `--primary`, `--popover`, `--font-sans`, `--font-mono`),
+  else the browser's light or dark scheme.
+- The modal uses `<dialog>` with invoker commands (`commandfor`/`command`) and
+  `closedby="any"` (Esc, ✕ or a click outside closes it); a small script covers browsers without
+  invoker commands. Inside a rendered frame (T3 Code), the dialog can only be as tall as the frame.
 - Base64 makes the page about a third larger than the audio: roughly 8 KB per second of speech
   at Edge's 48 kbps.
 - In T3 Code, a full-access thread can show the page inline by passing its path to

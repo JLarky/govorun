@@ -177,18 +177,25 @@ pub fn split_text(text: str, max_chars: u64) -> Vec<str> {
     pack(pieces, max_chars)
 }
 
-/// One stretch of speech in one voice.
-pub struct Turn { voice: str, text: str }
+/// One stretch of speech by one speaker in one voice. `speaker` is the script name or dialogue
+/// prefix that selected it (see `speaker_label`), empty when there is none.
+pub struct Turn { voice: str, text: str, speaker: str = "" }
 
-fn push_turn(mut turns: Vec<Turn>, voice: str, line: str) {
+fn push_turn(mut turns: Vec<Turn>, voice: str, speaker: str, line: str) {
     if line.is_empty() { return }
     let n = turns.len()
-    if n > 0 && turns[n - 1].voice == voice {
+    if n > 0 && turns[n - 1].voice == voice && turns[n - 1].speaker == speaker {
         let last = turns.pop() ?? Turn { voice: "", text: "" }
-        turns.push(Turn { voice: voice.clone(), text: "${last.text}\n$line" })
+        turns.push(Turn { voice: voice.clone(), text: "${last.text}\n$line", speaker: speaker.clone() })
     } else {
-        turns.push(Turn { voice: voice.clone(), text: line.clone() })
+        turns.push(Turn { voice: voice.clone(), text: line.clone(), speaker: speaker.clone() })
     }
+}
+
+/// A dialogue prefix as a speaker's name: `"Speaker 1: "` is `Speaker 1`.
+pub fn speaker_label(prefix: str) -> str {
+    let p = prefix.trim()
+    if p.ends_with(":") { p[0..p.len() - 1].trim() } else { p }
 }
 
 /// A `speak` speaker: an Edge voice and the line prefix that selects it (`""` for none).
@@ -197,24 +204,29 @@ pub struct Speaking { voice: str, prefix: str }
 /// Splits `speak` text into turns. A line starting with the second speaker's prefix (when set)
 /// goes to that voice; a line starting with the first speaker's prefix (when set) goes to the
 /// first voice; the prefix is removed. Other lines continue the current speaker (the first at
-/// the start). Adjacent lines of the same voice merge into one turn.
+/// the start). Adjacent lines of the same speaker merge into one turn.
 pub fn dialogue_turns(text: str, first: Speaking, second: Speaking) -> Vec<Turn> {
     let voice = first.voice.clone()
     let prefix = first.prefix.clone()
     let voice2 = second.voice.clone()
     let prefix2 = second.prefix.clone()
     let turns: Vec<Turn> = []
+    let label = speaker_label(prefix)
+    let label2 = speaker_label(prefix2)
     let current = voice.clone()
+    let who = label.clone()
     for raw in text.lines() {
         let line = raw.trim()
         if !prefix2.is_empty() && line.starts_with(prefix2.trim()) {
             current = voice2.clone()
-            push_turn(mut turns, current, line[prefix2.trim().len()..line.len()].trim())
+            who = label2.clone()
+            push_turn(mut turns, current, who, line[prefix2.trim().len()..line.len()].trim())
         } else if !prefix.is_empty() && line.starts_with(prefix.trim()) {
             current = voice.clone()
-            push_turn(mut turns, current, line[prefix.trim().len()..line.len()].trim())
+            who = label.clone()
+            push_turn(mut turns, current, who, line[prefix.trim().len()..line.len()].trim())
         } else {
-            push_turn(mut turns, current, line)
+            push_turn(mut turns, current, who, line)
         }
     }
     turns
@@ -246,7 +258,7 @@ pub fn parse_script(script: str, names: Vec<str>, voices: Vec<str>) -> Vec<Turn>
         if idx == names.len() {
             fail ScriptError { message: "script line $no: unknown speaker '$name' (map it with --speaker $name=<voice>)" }
         }
-        push_turn(mut turns, voices[idx], body)
+        push_turn(mut turns, voices[idx], names[idx], body)
     }
     if turns.is_empty() {
         fail ScriptError { message: "script has no lines to synthesize" }

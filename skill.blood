@@ -44,15 +44,17 @@ tts voices --search emma            # find voices; also --gender F, --accent GB,
 
 ## Show it in a T3 Code thread
 
-`--html` writes one self-contained page: an audio player with the audio embedded, plus the
-text, voice and size. It loads nothing from the network.
+`--html` writes one self-contained page: a player with the audio embedded, a strip of text
+that follows playback, and a Show text button that opens the whole text (click a sentence to
+jump there). It loads nothing from the network.
 
 1. `tts speak --text \"...\" --html --output /abs/path/tts.html` (also works for
    `synthesize-script ... --html --output talk.html`).
 2. Load the render tools if they are deferred: ToolSearch `select:mcp__t3-code__html_preview,mcp__t3-code__html_render`.
 3. `html_preview` with `path` set to the page's absolute path; it returns `contentHeight`.
-4. `html_render` with the same `path`, a short `title`, and that height (about 160 for one
-   short text). The thread now shows a playable player above your reply; do not describe it.
+4. `html_render` with the same `path`, a short `title`, and that height (about 330; the page
+   stays that height however long the text is). The thread now shows a playable player above
+   your reply; do not describe it.
 
 Passing `path` works only in a **full-access** thread. Elsewhere the call fails with \"only
 full-access threads may pass a path\". Then either:
