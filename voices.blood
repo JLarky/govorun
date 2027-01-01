@@ -1,0 +1,117 @@
+namespace govorun
+
+// The `voices` catalog: rows come from edge-tts's voice list (see engine.blood), filtered here.
+
+/// One Edge voice.
+pub struct Voice {
+    name: str,
+    gender: Gender,
+    locale: str,
+    locale_name: str,
+    tones: Vec<str>,
+    new_pick: bool,
+}
+
+/// Python run in the project venv: prints edge-tts's voice list as tab-separated rows
+/// (ShortName, Gender, Locale, LocaleName, personalities), sorted by locale then name.
+pub const LIST_VOICES_PY: str = "import asyncio, edge_tts\nclean = lambda s: ' '.join(str(s).split())\nfor v in sorted(asyncio.run(edge_tts.list_voices()), key=lambda v: (v['Locale'], v['ShortName'])):\n    tag = v.get('VoiceTag') or {}\n    print('\\t'.join([clean(v['ShortName']), clean(v['Gender']), clean(v['Locale']), clean(v.get('LocaleName', '')), ', '.join(clean(p) for p in tag.get('VoicePersonalities') or [])]))\n"
+
+fn gender_of(text: str) -> Gender {
+    match text {
+        "Male" => Gender.M,
+        "Female" => Gender.F,
+        _ => Gender.N,
+    }
+}
+
+pub fn gender_code(g: Gender) -> str {
+    match g {
+        .M => "M",
+        .F => "F",
+        .N => "N",
+    }
+}
+
+/// Parses the rows `LIST_VOICES_PY` prints; malformed rows are skipped.
+pub fn parse_catalog(rows: str) -> Vec<Voice> {
+    let out: Vec<Voice> = []
+    for line in rows.lines() {
+        let f = line.split("\t")
+        if f.len() < 5 || f[0].is_empty() { continue }
+        let tones: Vec<str> = []
+        for t in f[4].split(",") {
+            let tt = t.trim()
+            if !tt.is_empty() { tones.push(tt.clone()) }
+        }
+        out.push(Voice {
+            name: f[0].clone(),
+            gender: gender_of(f[1]),
+            locale: f[2].clone(),
+            locale_name: f[3].clone(),
+            tones: tones,
+            // Edge has no "new" flag: its newest generation is the Multilingual voices.
+            new_pick: f[0].contains("Multilingual"),
+        })
+    }
+    out
+}
+
+fn eq_ci(a: str, b: str) -> bool {
+    std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b)
+}
+
+fn region_of(locale: str) -> str {
+    let parts = locale.split("-")
+    if parts.len() > 1 { parts[1].clone() } else { "" }
+}
+
+/// `--accent`: the locale (`en-GB`), its region (`GB`), or part of its name (`british` does not
+/// match; `united kingdom` and `kingdom` do), case-insensitive.
+fn accent_matches(v: Voice, accent: str) -> bool {
+    if eq_ci(accent, v.locale) || eq_ci(accent, region_of(v.locale)) { return true }
+    let a = std.text.ascii_lower_str(accent.trim())
+    !a.is_empty() && std.text.ascii_lower_str(v.locale_name).contains(a)
+}
+
+/// Whether `v` passes every filter in `a`. Repeated values of one filter are alternatives.
+pub fn voice_matches(v: Voice, a: VoicesArgs) -> bool {
+    if !a.gender.is_empty() && !a.gender.contains(v.gender) { return false }
+    if !a.accent.is_empty() {
+        let hit = loop (i: u64 = 0) {
+            if i >= a.accent.len() { break false }
+            if accent_matches(v, a.accent[i]) { break true }
+            continue(i + 1)
+        }
+        if !hit { return false }
+    }
+    if !a.tone.is_empty() {
+        let hit = loop (i: u64 = 0) {
+            if i >= a.tone.len() { break false }
+            let want = a.tone[i].clone()
+            if (v.tones.filter { t => eq_ci(t, want) }).len() > 0 { break true }
+            continue(i + 1)
+        }
+        if !hit { return false }
+    }
+    if a.new_picks_only && !v.new_pick { return false }
+    if a.search is .Some(q) {
+        let needle = std.text.ascii_lower_str(q)
+        let tones = std.text.join(v.tones, " ")
+        let hay = std.text.ascii_lower_str("${v.name} ${v.locale} ${v.locale_name} $tones")
+        if !hay.contains(needle) { return false }
+    }
+    true
+}
+
+/// Tab-separated rows: name, gender, locale, locale name, tones, `new`/`-`.
+pub fn voices_text(catalog: Vec<Voice>, a: VoicesArgs) -> str {
+    let out = ""
+    for v in catalog {
+        if voice_matches(v, a) {
+            let np = if v.new_pick { "new" } else { "-" }
+            let tones = std.text.join(v.tones, ", ")
+            out.push("${v.name}\t${gender_code(v.gender)}\t${v.locale}\t${v.locale_name}\t$tones\t$np\n")
+        }
+    }
+    out
+}

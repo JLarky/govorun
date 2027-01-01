@@ -1,0 +1,255 @@
+namespace govorun
+
+// Pure logic: voice/language mapping, speed, formats, chunking, script and dialogue parsing.
+// Everything here is testable offline; engine.blood does the process and file work.
+
+/// Edge voice used for `--voice default` when no language-specific voice applies.
+pub const DEFAULT_VOICE: str = "en-US-EmmaMultilingualNeural"
+
+/// `--language` code (lower case) and the Edge voice `--voice default` maps to.
+pub fn language_voices() -> Vec<(str, str)> {
+    [
+        ("en", "en-US-EmmaMultilingualNeural"),
+        ("en-us", "en-US-EmmaMultilingualNeural"),
+        ("en-gb", "en-GB-HollieNeural"),
+        ("en-au", "en-AU-NatashaNeural"),
+        ("en-in", "en-IN-NeerjaNeural"),
+        ("ru", "ru-RU-SvetlanaNeural"),
+        ("uk", "uk-UA-PolinaNeural"),
+        ("de", "de-DE-TanjaNeural"),
+        ("fr", "fr-FR-YvetteNeural"),
+        ("fr-ca", "fr-CA-SylvieNeural"),
+        ("es", "es-ES-ElviraNeural"),
+        ("es-mx", "es-MX-DaliaNeural"),
+        ("it", "it-IT-IsabellaNeural"),
+        ("pt", "pt-BR-FranciscaNeural"),
+        ("pt-pt", "pt-PT-RaquelNeural"),
+        ("nl", "nl-NL-ColetteNeural"),
+        ("pl", "pl-PL-ZofiaNeural"),
+        ("cs", "cs-CZ-VlastaNeural"),
+        ("sv", "sv-SE-SofieNeural"),
+        ("tr", "tr-TR-EmelNeural"),
+        ("ja", "ja-JP-NanamiNeural"),
+        ("ko", "ko-KR-SunHiNeural"),
+        ("zh", "zh-CN-XiaoxiaoNeural"),
+        ("zh-tw", "zh-TW-HsiaoChenNeural"),
+        ("hi", "hi-IN-SwaraNeural"),
+        ("ar", "ar-SA-ZariyahNeural"),
+        ("he", "he-IL-HilaNeural"),
+        ("kk", "kk-KZ-AigulNeural"),
+        ("ka", "ka-GE-EkaNeural"),
+    ]
+}
+
+fn lookup_language(key: str) -> Option<str> {
+    for pair in language_voices() {
+        if pair.0 == key { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+/// The voice `--voice default` means for `language` (`en`, `ru`, `pt-PT`, `ru_RU`, ...).
+/// A full locale is accepted when its own entry exists or its base language's voice has that
+/// locale (`ru-RU` -> `ru-RU-SvetlanaNeural`); anything else is `.None` (unsupported).
+pub fn language_default_voice(language: str) -> Option<str> {
+    let key = std.text.ascii_lower_str(language.trim()).replace("_", "-")
+    if key.is_empty() { return .None }
+    if lookup_language(key) is .Some(v) { return .Some(v) }
+    let dash = key.find("-") ?? key.len()
+    if dash == key.len() { return .None }
+    let base = key[0..dash].clone()
+    let .Some(v) = lookup_language(base) else { return .None }
+    // Locale of the base voice, e.g. "ru-ru" from "ru-RU-SvetlanaNeural".
+    if v.len() <= key.len() { return .None }
+    let dash_at: u8 = '-'
+    if v.byte(key.len()) != dash_at { return .None }
+    if std.text.ascii_lower_str(v[0..key.len()].clone()) == key { .Some(v) } else { .None }
+}
+
+/// Comma-separated `--language` codes, for error messages.
+pub fn supported_languages() -> str {
+    let keys: Vec<str> = []
+    for pair in language_voices() { keys.push(pair.0.clone()) }
+    std.text.join(keys, ", ")
+}
+
+/// Resolves `--voice` with `--language`: `default` maps through the language table; any other
+/// value is an Edge voice name passed through unchanged. Fails with the message to print.
+pub fn resolve_voice(voice: str, language: str) -> str fails { std.Malformed } {
+    let .Some(lang_voice) = language_default_voice(language) else {
+        fail std.Malformed { at: 0 }
+    }
+    if voice == "default" { lang_voice } else { voice.clone() }
+}
+
+/// edge-tts `--rate` for a 1..=200 speed: 100 -> `+0%`, 150 -> `+50%`, 50 -> `-50%`.
+pub fn rate_for(speed: u64) -> str {
+    if speed >= 100 { "+${speed - 100}%" } else { "-${100 - speed}%" }
+}
+
+/// Output formats: `mp3` is native; the rest are converted from MP3 by ffmpeg.
+pub fn supported_formats() -> Vec<str> {
+    ["mp3", "wav", "ogg", "opus", "flac", "aac", "m4a"]
+}
+
+pub fn is_supported_format(format: str) -> bool {
+    supported_formats().contains(format)
+}
+
+/// Whether `b` starts like an MP3 stream: an ID3 tag or an MPEG audio frame sync.
+pub fn looks_like_mp3(b: [u8]) -> bool {
+    if b.len() < 3 { return false }
+    let i: u8 = 'I'
+    let d: u8 = 'D'
+    let three: u8 = '3'
+    if b[0] == i && b[1] == d && b[2] == three { return true }
+    b[0] == 255 && (b[1] & 224) == 224
+}
+
+/// Number of Unicode scalar values in `s` (chunk sizes count characters, not bytes).
+pub fn char_len(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+/// Whitespace-separated words of `text` (spaces, tabs, CR, LF).
+pub fn words_of(text: str) -> Vec<str> {
+    let flat = text.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    let out: Vec<str> = []
+    for w in flat.split(" ") {
+        if !w.is_empty() { out.push(w.clone()) }
+    }
+    out
+}
+
+fn ends_sentence(w: str) -> bool {
+    w.ends_with(".") || w.ends_with("!") || w.ends_with("?")
+}
+
+/// Packs `pieces` greedily into space-joined chunks of at most `max_chars` characters.
+fn pack(pieces: Vec<str>, max_chars: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur: Vec<str> = []
+    let size: u64 = 0
+    for p in pieces {
+        let n = char_len(p)
+        let add = if cur.is_empty() { n } else { n + 1 }
+        if !cur.is_empty() && size + add > max_chars {
+            out.push(std.text.join(cur, " "))
+            cur = [p.clone()]
+            size = n
+        } else {
+            cur.push(p.clone())
+            size += add
+        }
+    }
+    if !cur.is_empty() { out.push(std.text.join(cur, " ")) }
+    out
+}
+
+/// Splits text into chunks of at most `max_chars` characters, as python-tts does: collapse
+/// whitespace, split after `.`/`!`/`?`, hard-wrap long sentences on words, then pack
+/// sentences greedily. A single word longer than `max_chars` stays whole.
+pub fn split_text(text: str, max_chars: u64) -> Vec<str> {
+    let words = words_of(text)
+    if words.is_empty() { return [] }
+    let flat = std.text.join(words, " ")
+    if char_len(flat) <= max_chars { return [flat] }
+    let sentences: Vec<str> = []
+    let cur: Vec<str> = []
+    for w in words {
+        cur.push(w.clone())
+        if ends_sentence(w) {
+            sentences.push(std.text.join(cur, " "))
+            cur = []
+        }
+    }
+    if !cur.is_empty() { sentences.push(std.text.join(cur, " ")) }
+    let pieces: Vec<str> = []
+    for s in sentences {
+        if char_len(s) <= max_chars {
+            pieces.push(s.clone())
+        } else {
+            for p in pack(words_of(s), max_chars) { pieces.push(p.clone()) }
+        }
+    }
+    pack(pieces, max_chars)
+}
+
+/// One stretch of speech in one voice.
+pub struct Turn { voice: str, text: str }
+
+fn push_turn(mut turns: Vec<Turn>, voice: str, line: str) {
+    if line.is_empty() { return }
+    let n = turns.len()
+    if n > 0 && turns[n - 1].voice == voice {
+        let last = turns.pop() ?? Turn { voice: "", text: "" }
+        turns.push(Turn { voice: voice.clone(), text: "${last.text}\n$line" })
+    } else {
+        turns.push(Turn { voice: voice.clone(), text: line.clone() })
+    }
+}
+
+/// A `speak` speaker: an Edge voice and the line prefix that selects it (`""` for none).
+pub struct Speaking { voice: str, prefix: str }
+
+/// Splits `speak` text into turns. A line starting with the second speaker's prefix (when set)
+/// goes to that voice; a line starting with the first speaker's prefix (when set) goes to the
+/// first voice; the prefix is removed. Other lines continue the current speaker (the first at
+/// the start). Adjacent lines of the same voice merge into one turn.
+pub fn dialogue_turns(text: str, first: Speaking, second: Speaking) -> Vec<Turn> {
+    let voice = first.voice.clone()
+    let prefix = first.prefix.clone()
+    let voice2 = second.voice.clone()
+    let prefix2 = second.prefix.clone()
+    let turns: Vec<Turn> = []
+    let current = voice.clone()
+    for raw in text.lines() {
+        let line = raw.trim()
+        if !prefix2.is_empty() && line.starts_with(prefix2.trim()) {
+            current = voice2.clone()
+            push_turn(mut turns, current, line[prefix2.trim().len()..line.len()].trim())
+        } else if !prefix.is_empty() && line.starts_with(prefix.trim()) {
+            current = voice.clone()
+            push_turn(mut turns, current, line[prefix.trim().len()..line.len()].trim())
+        } else {
+            push_turn(mut turns, current, line)
+        }
+    }
+    turns
+}
+
+/// A script problem: the message to print after `Error: `.
+pub struct ScriptError { message: str }
+
+/// Parses a `synthesize-script` script: every non-blank line is `Name: text`, where `Name` is
+/// mapped by `--speaker Name=voice`; lines starting with `#` are comments. `names`/`voices`
+/// are the mapping, already resolved to Edge voices. Adjacent lines of one speaker merge.
+pub fn parse_script(script: str, names: Vec<str>, voices: Vec<str>) -> Vec<Turn> fails { ScriptError } {
+    let turns: Vec<Turn> = []
+    let no: u64 = 0
+    for raw in script.lines() {
+        no += 1
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let colon = line.find(":") catch {
+            NotFound { .. } => fail ScriptError { message: "script line $no: expected 'Name: text'" },
+        }
+        let name = line[0..colon].trim()
+        let body = line[colon + 1..line.len()].trim()
+        let idx = loop (i: u64 = 0) {
+            if i >= names.len() { break names.len() }
+            if names[i] == name { break i }
+            continue(i + 1)
+        }
+        if idx == names.len() {
+            fail ScriptError { message: "script line $no: unknown speaker '$name' (map it with --speaker $name=<voice>)" }
+        }
+        push_turn(mut turns, voices[idx], body)
+    }
+    if turns.is_empty() {
+        fail ScriptError { message: "script has no lines to synthesize" }
+    }
+    turns
+}

@@ -1,0 +1,209 @@
+namespace govorun
+
+// The speech engine: Microsoft Edge TTS through the `edge-tts` CLI in the project venv.
+// govorun never talks to the network itself; edge-tts does.
+
+/// Why the engine could not do its job: the message to print after `Error: `.
+pub struct EngineError { message: str }
+
+/// Paths of the venv programs govorun runs.
+pub struct Engine { edge_tts: str, python: str }
+
+/// One edge-tts call: `text` spoken by `voice`.
+pub struct Job { text: str, voice: str }
+
+/// The venv: `$GOVORUN_VENV`, else `.venv` beside the running `tts` binary.
+pub fn find_engine() -> Engine needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { EngineError } {
+    let venv = if std.sys.Env.var("GOVORUN_VENV") is .Some(v) {
+        v.clone()
+    } else {
+        let exe = std.sys.Process.self_path() ?? ""
+        let dir = std.path.parent(exe) ?? "."
+        std.path.join(dir, ".venv")
+    }
+    let edge = std.path.join(venv, "bin/edge-tts")
+    let py = std.path.join(venv, "bin/python")
+    let found = std.sys.Fs.exists(edge) ?? false
+    if !found {
+        fail EngineError { message: "edge-tts not found at $edge; run scripts/setup.sh in the govorun checkout (or set GOVORUN_VENV to its venv)" }
+    }
+    Engine { edge_tts: edge, python: py }
+}
+
+fn last_line(text: str) -> str {
+    let out = ""
+    for l in text.lines() {
+        if !l.trim().is_empty() { out = l.trim().clone() }
+    }
+    out
+}
+
+fn ok_exit(s: std.sys.Exit) -> bool {
+    match s {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+}
+
+/// Runs `cmd` with stdout and stderr captured; a failure to start becomes an `EngineError`.
+fn run_captured(cmd: std.sys.Command, what: str) -> std.sys.Output needs { std.sys.Process } fails { EngineError } {
+    std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, .. } => fail EngineError { message: "could not run $what: ${std.text.show(kind)}" },
+    }
+}
+
+/// The Edge voice catalog, via `edge_tts.list_voices()` in the venv's Python.
+pub fn list_catalog(e: Engine, timeout_secs: u64) -> Vec<Voice> needs { std.sys.Process } fails { EngineError } {
+    let cmd = std.sys.command(e.python)
+    cmd.args = ["-c", LIST_VOICES_PY]
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = timeout_secs * 1_000_000_000
+    let out = run_captured(cmd, "edge-tts voice listing")?
+    if out.timed_out {
+        fail EngineError { message: "listing Edge voices timed out after ${timeout_secs}s" }
+    }
+    if !ok_exit(out.status) {
+        fail EngineError { message: "could not list Edge voices: ${last_line(out.stderr)}" }
+    }
+    let voices = parse_catalog(out.stdout)
+    if voices.is_empty() {
+        fail EngineError { message: "edge-tts returned an empty voice list" }
+    }
+    voices
+}
+
+/// Explains a failed edge-tts call: an unknown voice gets its own message; anything else
+/// carries edge-tts's last stderr line.
+fn diagnose(e: Engine, voice: str, stderr: str, timed_out: bool, timeout_secs: u64) -> EngineError needs { std.sys.Process } {
+    if timed_out {
+        return EngineError { message: "edge-tts timed out after ${timeout_secs}s (voice '$voice'); raise --timeout-secs or try again" }
+    }
+    let detail = last_line(stderr)
+    if detail.contains("Invalid voice") {
+        return EngineError { message: "unsupported voice '$voice': not an Edge TTS voice name (run 'tts voices' to list them)" }
+    }
+    let known = try list_catalog(e, 30)
+    if known is .Ok(cat) {
+        if (cat.filter { v => v.name == voice }).is_empty() {
+            return EngineError { message: "unsupported voice '$voice': not in the Edge TTS voice list (run 'tts voices' to list them)" }
+        }
+    }
+    EngineError { message: "edge-tts failed (voice '$voice'): $detail" }
+}
+
+fn edge_command(e: Engine, text_path: str, voice: str, rate: str, media: Option<str>, timeout_secs: u64) -> std.sys.Command {
+    let cmd = std.sys.command(e.edge_tts)
+    let args: Vec<str> = ["--file", text_path.clone(), "--voice", voice.clone(), "--rate=$rate", "--no-progress"]
+    if media is .Some(m) {
+        args.push("--write-media")
+        args.push(m.clone())
+    }
+    cmd.args = args
+    cmd.stderr = .Capture
+    cmd.timeout_ns = timeout_secs * 1_000_000_000
+    cmd
+}
+
+fn job_file(dir: str, i: u64, ext: str) -> str {
+    let n = "${i + 1}"
+    loop (s: str = n) {
+        if s.len() >= 4 { break std.path.join(dir, "chunk-$s.$ext") }
+        continue("0$s")
+    }
+}
+
+fn write_job_text(dir: str, i: u64, text: str) -> str needs { std.sys.Fs } fails { EngineError } {
+    let path = job_file(dir, i, "txt")
+    std.sys.write_text(path, text) catch {
+        std.sys.IoError { kind, .. } => fail EngineError { message: "could not write temp file $path: ${std.text.show(kind)}" },
+    }
+    path
+}
+
+/// Synthesizes every job (at most `width` edge-tts processes at once) and returns their MP3
+/// bytes concatenated in job order. Each chunk must be non-empty MP3 data.
+pub fn synthesize(e: Engine, jobs: Vec<Job>, rate: str, width: u64, timeout_secs: u64, dir: str) -> Vec<u8> needs { std.sys.Process, std.sys.Fs } fails { EngineError } {
+    let cmds: Vec<std.sys.Command> = []
+    for i in 0..jobs.len() {
+        let txt = write_job_text(dir, i, jobs[i].text)?
+        cmds.push(edge_command(e, txt, jobs[i].voice, rate, .Some(job_file(dir, i, "mp3")), timeout_secs))
+    }
+    let outs = std.sys.run_batch(cmds, width) catch {
+        std.sys.IoError { kind, .. } => fail EngineError { message: "could not start edge-tts: ${std.text.show(kind)}" },
+    }
+    let all = std.bytes.Bytes.new()
+    for i in 0..outs.len() {
+        let o = outs[i].clone()
+        if o.timed_out || !ok_exit(o.status) {
+            fail diagnose(e, jobs[i].voice, o.stderr, o.timed_out, timeout_secs)
+        }
+        let path = job_file(dir, i, "mp3")
+        let data = std.sys.Fs.read(path) ?? []
+        if data.is_empty() || !looks_like_mp3(data) {
+            fail EngineError { message: "edge-tts returned no audio for chunk ${i + 1} of ${jobs.len()} (voice '${jobs[i].voice}')" }
+        }
+        all.push_bytes(data)
+    }
+    std.bytes.Bytes.into_vec(move all)
+}
+
+/// `--stream` for MP3: runs the jobs in order with edge-tts writing straight to our stdout.
+pub fn stream(e: Engine, jobs: Vec<Job>, rate: str, timeout_secs: u64, dir: str) needs { std.sys.Process, std.sys.Fs } fails { EngineError } {
+    for i in 0..jobs.len() {
+        let txt = write_job_text(dir, i, jobs[i].text)?
+        let cmd = edge_command(e, txt, jobs[i].voice, rate, .None, timeout_secs)
+        cmd.stdout = .Inherit
+        let o = run_captured(cmd, "edge-tts")?
+        if o.timed_out || !ok_exit(o.status) {
+            fail diagnose(e, jobs[i].voice, o.stderr, o.timed_out, timeout_secs)
+        }
+    }
+}
+
+/// Whether `ffmpeg` runs.
+pub fn have_ffmpeg() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = ["-version"]
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    let r = try std.sys.Process.run_status(cmd)
+    match r {
+        .Ok(o) => ok_exit(o.status),
+        .Err(_) => false,
+    }
+}
+
+/// Converts MP3 `mp3` to `format` with ffmpeg and returns the converted bytes.
+pub fn convert(mp3: Vec<u8>, format: str, dir: str) -> Vec<u8> needs { std.sys.Process, std.sys.Fs } fails { EngineError } {
+    let src = std.path.join(dir, "all.mp3")
+    let dst = std.path.join(dir, "converted.$format")
+    std.sys.Fs.write(src, mp3) catch {
+        std.sys.IoError { kind, .. } => fail EngineError { message: "could not write temp file $src: ${std.text.show(kind)}" },
+    }
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = ["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", src.clone(), dst.clone()]
+    cmd.stdout = .Null
+    cmd.stderr = .Capture
+    let o = run_captured(cmd, "ffmpeg")?
+    if !ok_exit(o.status) {
+        fail EngineError { message: "ffmpeg could not convert to $format: ${last_line(o.stderr)}" }
+    }
+    let out = std.sys.Fs.read(dst) ?? []
+    if out.is_empty() {
+        fail EngineError { message: "ffmpeg produced no $format data" }
+    }
+    out
+}
+
+/// A fresh private temp directory for this run's chunks.
+pub fn make_temp_dir() -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { EngineError } {
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let root = if base.is_empty() { "/tmp" } else { base }
+    let dir = std.path.join(root, "tts-${std.sys.Process.pid()}")
+    let _ = std.sys.Fs.remove_tree(dir) ?? ()
+    std.sys.Fs.create_dir_mode(dir, 448) catch {
+        std.sys.IoError { kind, .. } => fail EngineError { message: "could not create temp dir $dir: ${std.text.show(kind)}" },
+    }
+    dir
+}

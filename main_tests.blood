@@ -18,19 +18,27 @@ fn voices_args(args: Vec<str>) -> VoicesArgs fails { cli.Usage } {
 }
 
 fn usage_code(args: Vec<str>) -> u8 {
-    let r = try cli.parse<Tts>(args)
-    match r {
+    match try cli.parse<Tts>(args) {
         .Ok(_) => 0,
         .Err(u) => u.code,
     }
 }
+
+fn usage_message(args: Vec<str>) -> str {
+    match try cli.parse<Tts>(args) {
+        .Ok(_) => "",
+        .Err(u) => u.message,
+    }
+}
+
+// ---- CLI surface ----
 
 test "speak defaults match reference" {
     let a = parse_speak(["speak", "--text", "hi"])?
     assert a.voice == "default"
     assert a.language == "en"
     assert a.format == "mp3"
-    assert a.speed.value == 100
+    assert a.speed == 100
     assert a.timeout_secs == 120
     assert !a.stream
     assert !a.buffered_stdout
@@ -39,7 +47,7 @@ test "speak defaults match reference" {
 test "speak flags accepted at top level" {
     let a = parse_speak(["--text", "hi", "--voice", "v1", "--voice2", "v2", "--voice-prefix", "A: ", "--voice-prefix2", "B: ", "--speed", "200", "--stream"])?
     assert a.voice == "v1"
-    assert a.speed.value == 200
+    assert a.speed == 200
     assert a.stream
 }
 
@@ -50,29 +58,45 @@ test "help exits 0" {
     assert usage_code(["synthesize-script", "--help"]) == 0
 }
 
-test "bad speed fails" {
-    assert usage_code(["speak", "--text", "hi", "--speed", "0"]) == 2
-    assert usage_code(["speak", "--text", "hi", "--speed", "201"]) == 2
-    assert usage_code(["speak", "--text", "hi", "--speed", "fast"]) == 2
-    assert usage_code(["speak", "--text", "hi", "--speed", "1"]) == 0
+test "help and errors name the program tts" {
+    assert PROG == "tts"
+    assert usage_message(["--help"]).contains("Usage: tts [OPTIONS] [COMMAND]")
+    assert usage_message(["speak", "--help"]).contains("Usage: tts speak [OPTIONS]")
+    assert usage_message(["speak", "--bogus"]).contains("Usage: tts speak [OPTIONS]")
+    assert !usage_message(["--help"]).contains("govorun")
 }
 
-test "unknown flag and missing value fail" {
+test "speed range is checked after parsing with the reference message" {
+    assert usage_code(["speak", "--text", "hi", "--speed", "0"]) == 0
+    assert usage_code(["speak", "--text", "hi", "--speed", "201"]) == 0
+    assert usage_code(["speak", "--text", "hi", "--speed", "fast"]) == 2
+    assert speed_problem(0) == .Some("--speed must be between 1 and 200")
+    assert speed_problem(201) == .Some("--speed must be between 1 and 200")
+    assert speed_problem(1).is_none()
+    assert speed_problem(200).is_none()
+}
+
+test "unknown flag and missing value are clap usage errors" {
     assert usage_code(["speak", "--bogus"]) == 2
     assert usage_code(["--bogus"]) == 2
     assert usage_code(["speak", "--text"]) == 2
-}
-
-test "text and text-stdin conflict" {
     assert usage_code(["speak", "--text", "a", "--text-stdin"]) == 2
 }
 
+test "unrecognized subcommand matches clap" {
+    assert is_subcommand("speak")
+    assert is_subcommand("synthesize-script")
+    assert is_subcommand("voices")
+    assert !is_subcommand("nope")
+    assert unrecognized_subcommand("nope") == "error: unrecognized subcommand 'nope'\n\nUsage: tts [OPTIONS]\n       tts <COMMAND>\n\nFor more information, try '--help'."
+}
+
 test "synthesize-script defaults and required args" {
-    let t = cli.parse<Tts>(["synthesize-script", "--script", "s.txt", "--speaker", "Ann=v1", "--speaker", "Bob=v2", "--output", "o.mp3"])?
+    let t = cli.parse<Tts>(["synthesize-script", "--script", "s.txt", "--speaker", "Ann=v1", "--speaker", "Bob = v2", "--output", "o.mp3"])?
     let .SynthesizeScript(a) = t else { assert false; return }
     assert a.chunk_size == 1200
     assert a.timeout_secs == 300
-    assert a.speed.value == 100
+    assert a.speed == 100
     assert a.language == "en"
     assert a.format == "mp3"
     assert a.concurrency.is_none()
@@ -84,45 +108,164 @@ test "synthesize-script defaults and required args" {
     assert usage_code(["synthesize-script", "--script", "s", "--speaker", "novoice", "--output", "o"]) == 2
 }
 
-test "voices gender filter" {
-    let out = voices_text(voices_args(["--gender", "F"])?)
-    assert out.contains("en-us-aria\t")
-    assert out.contains("en-gb-elsie\t")
-    assert !out.contains("\tM\t")
-    assert !out.contains("\tN\t")
-    let two = voices_text(voices_args(["--gender", "M", "--gender", "N"])?)
-    assert !two.contains("\tF\t")
-    assert two.lines().len() == 4
-}
-
-test "voices search filter" {
-    let out = voices_text(voices_args(["--search", "OLIV"])?)
-    assert out == "en-gb-oliver\tOliver\tM\tbritish\tdeep\t-\n"
-    assert voices_text(voices_args(["--search", "zzz"])?) == ""
-}
-
-test "voices accent tone and new picks filters" {
-    assert voices_text(voices_args(["--accent", "british", "--tone", "bright"])?).lines().len() == 1
-    assert voices_text(voices_args(["--new-picks-only"])?).lines().len() == 3
-    assert voices_text(voices_args([])?).lines().len() == 6
-}
-
 test "default output path uses format" {
     assert default_output("mp3") == "tts-output.mp3"
     assert default_output("wav") == "tts-output.wav"
 }
 
-fn usage_message(args: Vec<str>) -> str {
-    match try cli.parse<Tts>(args) {
+// ---- voice, language, speed, format ----
+
+test "rate mapping" {
+    assert rate_for(100) == "+0%"
+    assert rate_for(150) == "+50%"
+    assert rate_for(50) == "-50%"
+    assert rate_for(1) == "-99%"
+    assert rate_for(200) == "+100%"
+}
+
+test "language default voices" {
+    assert language_default_voice("en") == .Some("en-US-EmmaMultilingualNeural")
+    assert language_default_voice("ru") == .Some("ru-RU-SvetlanaNeural")
+    assert language_default_voice("RU") == .Some("ru-RU-SvetlanaNeural")
+    assert language_default_voice("ru-RU") == .Some("ru-RU-SvetlanaNeural")
+    assert language_default_voice("ru_ru") == .Some("ru-RU-SvetlanaNeural")
+    assert language_default_voice("en-GB") == .Some("en-GB-HollieNeural")
+    assert language_default_voice("pt-PT") == .Some("pt-PT-RaquelNeural")
+    assert language_default_voice("pt-BR") == .Some("pt-BR-FranciscaNeural")
+    assert language_default_voice("xx").is_none()
+    assert language_default_voice("de-AT").is_none()
+    assert language_default_voice("").is_none()
+    assert supported_languages().starts_with("en, en-us, en-gb")
+}
+
+test "voice resolution" {
+    assert resolve_voice("default", "en")? == DEFAULT_VOICE
+    assert resolve_voice("default", "ru")? == "ru-RU-SvetlanaNeural"
+    assert resolve_voice("en-GB-OliverNeural", "en")? == "en-GB-OliverNeural"
+    assert resolve_voice("en-GB-OliverNeural", "ru")? == "en-GB-OliverNeural"
+    let bad = try resolve_voice("default", "klingon")
+    assert bad.is_err()
+}
+
+test "formats" {
+    assert is_supported_format("mp3")
+    assert is_supported_format("wav")
+    assert is_supported_format("m4a")
+    assert !is_supported_format("MP3")
+    assert !is_supported_format("xyz")
+}
+
+test "mp3 sniffing" {
+    let frame: Vec<u8> = [255, 243, 100, 196]
+    let id3: Vec<u8> = [73, 68, 51, 4]
+    let text: Vec<u8> = [104, 105, 33, 10]
+    let none: Vec<u8> = []
+    assert looks_like_mp3(frame)
+    assert looks_like_mp3(id3)
+    assert !looks_like_mp3(text)
+    assert !looks_like_mp3(none)
+}
+
+// ---- chunking and parsing ----
+
+test "split_text keeps short text whole and collapses whitespace" {
+    assert split_text("  Hello \n\n world.\t", 100) == ["Hello world."]
+    assert split_text(" \n ", 100).is_empty()
+}
+
+test "split_text packs sentences under the limit" {
+    let chunks = split_text("One two. Three four! Five six? Seven.", 20)
+    assert chunks == ["One two. Three four!", "Five six? Seven."]
+    for c in chunks { assert char_len(c) <= 20 }
+}
+
+test "split_text hard-wraps long sentences on words" {
+    let chunks = split_text("aaaa bbbb cccc dddd eeee", 9)
+    assert chunks == ["aaaa bbbb", "cccc dddd", "eeee"]
+    assert split_text("supercalifragilistic word", 5) == ["supercalifragilistic", "word"]
+}
+
+test "split_text counts characters, not bytes" {
+    assert char_len("привет") == 6
+    assert split_text("привет мир", 10) == ["привет мир"]
+}
+
+test "dialogue turns by prefix" {
+    let turns = dialogue_turns("Speaker 1: Hi there.\nSpeaker 2: Hello.\nHow are you?\nSpeaker 1: Fine.", Speaking { voice: "v1", prefix: "Speaker 1: " }, Speaking { voice: "v2", prefix: "Speaker 2: " })
+    assert turns.len() == 3
+    assert turns[0].voice == "v1"
+    assert turns[0].text == "Hi there."
+    assert turns[1].voice == "v2"
+    assert turns[1].text == "Hello.\nHow are you?"
+    assert turns[2].voice == "v1"
+    assert turns[2].text == "Fine."
+}
+
+test "dialogue with only a primary prefix strips it" {
+    let turns = dialogue_turns("A: one\nA: two", Speaking { voice: "v1", prefix: "A:" }, Speaking { voice: "v2", prefix: "" })
+    assert turns.len() == 1
+    assert turns[0].text == "one\ntwo"
+}
+
+test "parse_script maps speakers and merges adjacent lines" {
+    let turns = parse_script("# intro\nAnn: Hello.\n\nAnn: Still me.\nBob: Hi Ann: nice.\n", ["Ann", "Bob"], ["va", "vb"])?
+    assert turns.len() == 2
+    assert turns[0].voice == "va"
+    assert turns[0].text == "Hello.\nStill me."
+    assert turns[1].voice == "vb"
+    assert turns[1].text == "Hi Ann: nice."
+}
+
+fn script_error(script: str) -> str {
+    let r = try parse_script(script, ["Ann"], ["va"])
+    match r {
         .Ok(_) => "",
-        .Err(u) => u.message,
+        .Err(e) => e.message,
     }
 }
 
-test "help and errors name the program tts" {
-    assert PROG == "tts"
-    assert usage_message(["--help"]).contains("Usage: tts [OPTIONS] [COMMAND]")
-    assert usage_message(["speak", "--help"]).contains("Usage: tts speak [OPTIONS]")
-    assert usage_message(["speak", "--bogus"]).contains("Usage: tts speak [OPTIONS]")
-    assert !usage_message(["--help"]).contains("govorun")
+test "parse_script errors" {
+    assert script_error("Carol: hi") == "script line 1: unknown speaker 'Carol' (map it with --speaker Carol=<voice>)"
+    assert script_error("Ann: hi\njust text") == "script line 2: expected 'Name: text'"
+    assert script_error("# only a comment\n\n") == "script has no lines to synthesize"
+}
+
+// ---- voices catalog ----
+
+fn fixture() -> Vec<Voice> {
+    parse_catalog("en-GB-HollieNeural\tFemale\ten-GB\tEnglish (United Kingdom)\tFriendly, Positive\nen-GB-OliverNeural\tMale\ten-GB\tEnglish (United Kingdom)\tFriendly, Positive\nen-US-EmmaMultilingualNeural\tFemale\ten-US\tEnglish (United States)\tCheerful, Clear, Conversational\nru-RU-DmitryNeural\tMale\tru-RU\tRussian (Russia)\tFriendly, Positive\nbroken row\n")
+}
+
+test "catalog parsing" {
+    let cat = fixture()
+    assert cat.len() == 4
+    assert cat[2].name == "en-US-EmmaMultilingualNeural"
+    assert cat[2].new_pick
+    assert !cat[0].new_pick
+    assert cat[2].tones == ["Cheerful", "Clear", "Conversational"]
+}
+
+test "voices gender filter" {
+    let out = voices_text(fixture(), voices_args(["--gender", "F"])?)
+    assert out.lines().len() == 2
+    assert !out.contains("\tM\t")
+    assert voices_text(fixture(), voices_args(["--gender", "N"])?) == ""
+    assert voices_text(fixture(), voices_args(["--gender", "M", "--gender", "F"])?).lines().len() == 4
+}
+
+test "voices search filter" {
+    let out = voices_text(fixture(), voices_args(["--search", "emma"])?)
+    assert out == "en-US-EmmaMultilingualNeural\tF\ten-US\tEnglish (United States)\tCheerful, Clear, Conversational\tnew\n"
+    assert voices_text(fixture(), voices_args(["--search", "russia"])?).lines().len() == 1
+    assert voices_text(fixture(), voices_args(["--search", "zzz"])?) == ""
+}
+
+test "voices accent tone and new picks filters" {
+    assert voices_text(fixture(), voices_args(["--accent", "en-gb"])?).lines().len() == 2
+    assert voices_text(fixture(), voices_args(["--accent", "GB"])?).lines().len() == 2
+    assert voices_text(fixture(), voices_args(["--accent", "united kingdom", "--accent", "RU"])?).lines().len() == 3
+    assert voices_text(fixture(), voices_args(["--tone", "clear"])?).lines().len() == 1
+    assert voices_text(fixture(), voices_args(["--tone", "friendly", "--gender", "M"])?).lines().len() == 2
+    assert voices_text(fixture(), voices_args(["--new-picks-only"])?).lines().len() == 1
+    assert voices_text(fixture(), voices_args([])?).lines().len() == 4
 }
