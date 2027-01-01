@@ -280,3 +280,55 @@ test "voices reports an unreachable engine" {
         assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
     }
 }
+
+// ---- --html ----
+
+fn b64(s: str) -> str { std.enc.base64_str(std.bytes.of_str(s), std.enc.Base64.Standard) }
+
+test "speak --html writes a page with the audio embedded to tts-output.html" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Speech.Fake, Transcoder.Fake } {
+        assert run(["speak", "--text", "Hello <world> & co.", "--html"])? == 0
+        let page = file_text(DEFAULT_HTML_OUTPUT)
+        assert page.contains("src=\"data:audio/mpeg;base64,${b64(clip(EMMA, "+0%", "Hello <world> & co."))}\"")
+        assert page.contains("<title>Hello &lt;world&gt; &amp; co.</title>")
+        assert page.contains("voice $EMMA · speed 100 · mp3")
+        assert !has_file(default_output("mp3"))
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+    }
+}
+
+test "speak --html honours --output, --format and --buffered-stdout" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Speech.Fake, Transcoder.Fake } {
+        assert run(["speak", "--text", "Wave.", "--html", "--format", "wav", "--output", "/w.html"])? == 0
+        assert file_text("/w.html").contains("src=\"data:audio/wav;base64,${b64("WAV:${clip(EMMA, "+0%", "Wave.")}")}\"")
+        assert run(["speak", "--text", "Out.", "--html", "--buffered-stdout"])? == 0
+        assert out_text().starts_with("<!DOCTYPE html>")
+        assert out_text().contains(b64(clip(EMMA, "+0%", "Out.")))
+    }
+}
+
+test "speak --html lists both voices of a dialogue" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Speech.Fake, Transcoder.Fake } {
+        assert run(["speak", "--text", "A: Hi.\nB: Yo.", "--voice-prefix", "A: ", "--voice2", OLIVER, "--voice-prefix2", "B: ", "--html"])? == 0
+        assert file_text(DEFAULT_HTML_OUTPUT).contains("voice $EMMA, $OLIVER · speed 100")
+    }
+}
+
+test "a failed speak --html writes no page" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Speech.Fake, Transcoder.Fake } {
+        assert run(["speak", "--text", "[silent]", "--html"])? == 1
+        assert !has_file(DEFAULT_HTML_OUTPUT)
+    }
+}
+
+test "synthesize-script --html shows the script and speakers" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Speech.Fake, Transcoder.Fake } {
+        std.sys.Fs.write("/talk.txt", std.bytes.of_str("Ann: Hello.\nBob: Hi!\n"))?
+        assert run(["synthesize-script", "--script", "/talk.txt", "--speaker", "Ann=default", "--speaker", "Bob=$OLIVER", "--output", "/talk.html", "--html"])? == 0
+        let page = file_text("/talk.html")
+        assert page.contains("<title>talk.txt</title>")
+        assert page.contains("speakers Ann=$EMMA, Bob=$OLIVER · speed 100 · mp3")
+        assert page.contains("<p class=\"text\">Ann: Hello.\nBob: Hi!</p>")
+        assert page.contains(b64("${clip(EMMA, "+0%", "Hello.")}${clip(OLIVER, "+0%", "Hi!")}"))
+    }
+}

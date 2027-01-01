@@ -137,6 +137,7 @@ another disk with `BLOOD_CACHE_DIR=$HOME/.cache/blood-govorun`.
 ./tts speak --text "Привет!" --language ru --output ru.mp3
 echo "Hello" | ./tts speak --text-stdin --stream > hello.mp3
 ./tts speak --text "Slow down" --speed 70 --format wav --output slow.wav
+./tts speak --text "Hello" --html                       # writes ./tts-output.html with a player
 ./tts voices --gender F --accent GB
 ./tts synthesize-script --script dialog.txt \
     --speaker Ann=default --speaker Bob=en-GB-OliverNeural --output dialog.mp3
@@ -224,6 +225,24 @@ exits 1 with the supported list. The name is case-sensitive (`mp3`, not `MP3`).
   frame or ID3 header for `mp3`), then writes it to stdout. It wins if `--stream` is also given.
 - `--timeout-secs`: time limit for each edge-tts process (one per chunk), default 120. A process
   that runs past it is killed, and the run fails with exit 1.
+
+## HTML output (`--html`)
+
+`--html` (on `speak` and `synthesize-script`) writes one self-contained HTML page instead of raw
+audio: an `<audio>` player with the audio embedded as a base64 `data:` URI (in `--format`), the
+title, the spoken text or script, and the voice, speed, format and size. It loads nothing from
+the network, so it opens from disk, can be mailed, or shown by tools that render HTML inline.
+
+- `speak --html` writes `tts-output.html` unless `--output` is given; with `--buffered-stdout`
+  the page goes to stdout. `--html` with `--stream` is a usage error (exit 2).
+- Text from the input is HTML-escaped. Colours follow the host page's CSS variables when present
+  (`--foreground`, `--muted-foreground`, `--font-sans`, `--font-mono`), else the browser's light
+  or dark scheme.
+- Base64 makes the page about a third larger than the audio: roughly 8 KB per second of speech
+  at Edge's 48 kbps.
+- In T3 Code, a full-access thread can show the page inline by passing its path to
+  `html_render`. Other threads only accept HTML typed into the call, which limits audio to what
+  fits in it.
 
 ## Two voices in `speak`
 
@@ -318,6 +337,7 @@ tts <COMMAND>
 | `--output <OUTPUT>` | `tts-output.<format>` | Output file path |
 | `--stream` | | MP3 bytes to stdout as they arrive |
 | `--buffered-stdout` | | Check the audio, then write it to stdout |
+| `--html` | | Write an HTML page with the audio embedded; default output `tts-output.html`. Not with `--stream` |
 | `--timeout-secs <TIMEOUT_SECS>` | `120` | Time limit per edge-tts process |
 | `-h, --help` | | |
 
@@ -334,6 +354,7 @@ tts <COMMAND>
 | `--speed <1-200>` | `100` | |
 | `--timeout-secs <N>` | `300` | Time limit per edge-tts process |
 | `--language <CODE>` | `en` | Used for `Name=default` speakers |
+| `--html` | | Write an HTML page with the audio embedded to `--output` |
 | `-h, --help` | | |
 
 ## Differences from Muse `tts`
@@ -345,6 +366,7 @@ tts <COMMAND>
 - **Script format and dialogue rules** (`Name: text` lines, prefix handling) are govorun's
   design. Muse's exact script grammar was not available to copy.
 - **`--concurrency`** defaults to 4 (the reference shows no default).
+- **`--html`** is govorun's own addition; the reference has no such flag.
 - **Top-level usage line.** Blood renders `Usage: tts [OPTIONS] [COMMAND]` on one line in
   `--help` and in flag errors. Muse shows two lines (`tts [OPTIONS]` and `tts <COMMAND>`). The
   unknown-subcommand error does print the two-line form.

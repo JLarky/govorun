@@ -45,6 +45,9 @@ pub struct SpeakArgs {
     stream: bool,
     /// Buffer and validate before writing raw bytes to stdout
     buffered_stdout: bool,
+    /// Write a self-contained HTML page with the audio embedded instead of raw audio
+    @cli.Command(conflicts: "stream")
+    html: bool,
     /// HTTP timeout in seconds
     @cli.Command(default: "120")
     timeout_secs: u64,
@@ -77,6 +80,8 @@ pub struct ScriptArgs {
     /// Language code
     @cli.Command(value_name: "CODE", default: "en")
     language: str,
+    /// Write a self-contained HTML page with the audio embedded instead of raw audio
+    html: bool,
 }
 
 @derive(cli.Command)
@@ -143,6 +148,9 @@ pub fn default_output(format: str) -> str {
     "tts-output.$format"
 }
 
+/// Default output path for `speak --html`.
+pub const DEFAULT_HTML_OUTPUT: str = "tts-output.html"
+
 /// A runtime or validation failure: `Error: <msg>` on stderr, exit code 1.
 fn fail_msg(msg: str) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("Error: $msg")
@@ -179,15 +187,17 @@ pub enum Sink { File(str), Stream, Buffered }
 
 /// Synthesizes `jobs` and delivers them to `sink` in `format`. Nothing is written to the
 /// output path unless every chunk came back as MP3.
-fn deliver(jobs: Vec<Job>, rate: str, width: u64, timeout_secs: u64, format: str, sink: Sink) -> u8 needs { Speech, Transcoder, std.sys.Fs, std.sys.Stdio } {
-    let done = try produce(jobs, rate, width, timeout_secs, format, sink)
+fn deliver(jobs: Vec<Job>, rate: str, width: u64, timeout_secs: u64, format: str, sink: Sink, page: Option<PageInfo>) -> u8 needs { Speech, Transcoder, std.sys.Fs, std.sys.Stdio } {
+    let done = try produce(jobs, rate, width, timeout_secs, format, sink, page)
     match done {
         .Ok(code) => code,
         .Err(e) => fail_msg(e.message),
     }
 }
 
-fn produce(jobs: Vec<Job>, rate: str, width: u64, timeout_secs: u64, format: str, sink: Sink) -> u8 needs { Speech, Transcoder, std.sys.Fs, std.sys.Stdio } fails { EngineError } {
+/// With `page`, the audio is wrapped in a self-contained HTML page (see html.blood) before it
+/// goes to the sink.
+fn produce(jobs: Vec<Job>, rate: str, width: u64, timeout_secs: u64, format: str, sink: Sink, page: Option<PageInfo>) -> u8 needs { Speech, Transcoder, std.sys.Fs, std.sys.Stdio } fails { EngineError } {
     if sink is .Stream {
         if format == "mp3" {
             Speech.stream(jobs, rate, timeout_secs) catch {
@@ -202,7 +212,8 @@ fn produce(jobs: Vec<Job>, rate: str, width: u64, timeout_secs: u64, format: str
         _ => ?,
     }
     let mp3 = join_clips(jobs, clips)?
-    let audio = if format == "mp3" { mp3 } else { Transcoder.convert(mp3, format)? }
+    let converted = if format == "mp3" { mp3 } else { Transcoder.convert(mp3, format)? }
+    let audio = if page is .Some(info) { std.bytes.of_str(audio_page(converted, format, info)) } else { converted }
     match sink {
         .File(path) => {
             std.sys.Fs.write_atomic(path, audio) catch {
@@ -284,10 +295,23 @@ pub fn speak(a: SpeakArgs) -> u8 needs { Speech, Transcoder, std.sys.Fs, std.sys
         Sink.Buffered
     } else if a.stream {
         Sink.Stream
+    } else if a.html {
+        Sink.File(a.output.clone() ?? DEFAULT_HTML_OUTPUT)
     } else {
         Sink.File(a.output.clone() ?? default_output(a.format))
     }
-    deliver(jobs, rate_for(a.speed), DEFAULT_CONCURRENCY, a.timeout_secs, a.format, sink)
+    let page: Option<PageInfo> = if a.html {
+        let facts: Vec<str> = []
+        let used: Vec<str> = []
+        for j in jobs { if !used.contains(j.voice) { used.push(j.voice.clone()) } }
+        facts.push("voice ${std.text.join(used, ", ")}")
+        facts.push("speed ${a.speed}")
+        facts.push(a.format.clone())
+        .Some(PageInfo { title: page_title(text, 60), text: text.trim(), facts: facts })
+    } else {
+        .None
+    }
+    deliver(jobs, rate_for(a.speed), DEFAULT_CONCURRENCY, a.timeout_secs, a.format, sink, page)
 }
 
 /// `synthesize-script`: `Name: text` lines, chunked by `--chunk-size`, run `--concurrency`
@@ -323,7 +347,14 @@ pub fn synthesize_script(a: ScriptArgs) -> u8 needs { Speech, Transcoder, std.sy
             jobs.push(Job { text: chunk.clone(), voice: t.voice.clone() })
         }
     }
-    deliver(jobs, rate_for(a.speed), width, a.timeout_secs, a.format, Sink.File(a.output.clone()))
+    let page: Option<PageInfo> = if a.html {
+        let cast: Vec<str> = []
+        for i in 0..names.len() { cast.push("${names[i]}=${voices[i]}") }
+        .Some(PageInfo { title: std.path.file_name(a.script) ?? a.script.clone(), text: script.trim(), facts: ["speakers ${std.text.join(cast, ", ")}", "speed ${a.speed}", a.format.clone()] })
+    } else {
+        .None
+    }
+    deliver(jobs, rate_for(a.speed), width, a.timeout_secs, a.format, Sink.File(a.output.clone()), page)
 }
 
 /// `voices`: the live Edge catalog, filtered.

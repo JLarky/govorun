@@ -1,0 +1,103 @@
+namespace govorun
+
+// `--html`: the audio wrapped in one self-contained HTML page (an <audio> player with the audio
+// embedded as a data: URI, plus what was spoken). It loads nothing from the network, so it can be
+// opened from disk, mailed, or rendered by tools that show HTML inline. Colours use the host's
+// CSS variables when it has them (T3 Code's --foreground, --muted-foreground, --radius) and fall
+// back to the browser's own light or dark scheme.
+
+/// What the page says about the audio.
+pub struct PageInfo {
+    /// Heading, e.g. the first words of the text or the script's file name.
+    title: str,
+    /// The spoken text (speak) or script (synthesize-script), shown under the player.
+    text: str,
+    /// Short facts, e.g. ["voice en-US-EmmaMultilingualNeural", "speed 100"].
+    facts: Vec<str>,
+}
+
+/// MIME type for an output format, for the data: URI.
+pub fn audio_mime(format: str) -> str {
+    match format {
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "opus" => "audio/ogg; codecs=opus",
+        "flac" => "audio/flac",
+        "aac" => "audio/aac",
+        "m4a" => "audio/mp4",
+        _ => "application/octet-stream",
+    }
+}
+
+/// `s` with the five HTML-significant characters escaped, safe in text and quoted attributes.
+/// They are all ASCII, so working on UTF-8 bytes leaves every other character intact.
+pub fn html_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(s) {
+        match b {
+            38 => out.push_str("&amp;"),
+            60 => out.push_str("&lt;"),
+            62 => out.push_str("&gt;"),
+            34 => out.push_str("&quot;"),
+            39 => out.push_str("&#39;"),
+            _ => out.push_byte(b),
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// A heading from the text: its first `limit` characters (whitespace collapsed), with "…" when
+/// it was cut.
+pub fn page_title(text: str, limit: u64) -> str {
+    let words = std.text.join(words_of(text), " ")
+    if char_len(words) <= limit { return words }
+    let end = loop (at: u64 = 0, n: u64 = 0) {
+        if n == limit || at >= words.len() { break at }
+        continue(at + std.text.decode_char(words, at).len, n + 1)
+    }
+    "${words[0..end].trim()}…"
+}
+
+/// The page for `audio` in `format`.
+pub fn audio_page(audio: [u8], format: str, info: PageInfo) -> str {
+    let title = html_escape(info.title)
+    let facts: Vec<str> = []
+    for f in info.facts { facts.push(html_escape(f)) }
+    facts.push("${audio.len} bytes")
+    let data = std.enc.base64_str(audio, std.enc.Base64.Standard)
+    let mime = html_escape(audio_mime(format))
+    "<!DOCTYPE html>
+<html lang=\"en\">
+<head>
+<meta charset=\"utf-8\">
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
+<meta name=\"generator\" content=\"govorun tts\">
+<title>$title</title>
+<style>
+:root { color-scheme: light dark; }
+body { margin: 0; font-family: var(--font-sans, system-ui, sans-serif); color: var(--foreground, CanvasText); }
+.tts { display: flex; flex-direction: column; gap: 10px; max-width: 720px; }
+.tts h1 { margin: 0; font-size: 15px; font-weight: 600; }
+.tts audio { width: 100%; max-width: 520px; }
+.tts .facts { font: 12px var(--font-mono, ui-monospace, monospace); color: var(--muted-foreground, GrayText); }
+.tts .text { margin: 0; white-space: pre-wrap; font-size: 14px; line-height: 1.5; }
+</style>
+</head>
+<body>
+<main class=\"tts\">
+<h1>$title</h1>
+<audio controls preload=\"metadata\" src=\"data:$mime;base64,$data\"></audio>
+<div class=\"facts\"><span class=\"duration\"></span>${std.text.join(facts, " · ")}</div>
+<p class=\"text\">${html_escape(info.text)}</p>
+</main>
+<script>
+const player = document.querySelector('.tts audio');
+player.addEventListener('loadedmetadata', () => {
+  if (isFinite(player.duration)) document.querySelector('.tts .duration').textContent = player.duration.toFixed(1) + ' s · ';
+});
+</script>
+</body>
+</html>
+"
+}

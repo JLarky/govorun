@@ -269,3 +269,41 @@ test "voices accent tone and new picks filters" {
     assert voices_text(fixture(), voices_args(["--new-picks-only"])?).lines().len() == 1
     assert voices_text(fixture(), voices_args([])?).lines().len() == 4
 }
+
+// ---- --html page ----
+
+test "--html is a flag on speak and synthesize-script, and conflicts with --stream" {
+    assert parse_speak(["speak", "--text", "hi", "--html"])?.html
+    assert !parse_speak(["speak", "--text", "hi"])?.html
+    assert usage_code(["speak", "--text", "hi", "--html", "--stream"]) == 2
+    assert usage_code(["synthesize-script", "--script", "s", "--speaker", "A=v", "--output", "o.html", "--html"]) == 0
+}
+
+test "html escaping keeps other characters intact" {
+    assert html_escape("a <b> & \"c\" 'd'") == "a &lt;b&gt; &amp; &quot;c&quot; &#39;d&#39;"
+    assert html_escape("Привет, мир! — «ok»") == "Привет, мир! — «ok»"
+    assert html_escape("") == ""
+}
+
+test "page titles are cut on characters, not bytes" {
+    assert page_title("  Hello \n world  ", 60) == "Hello world"
+    assert page_title("Привет мир, как дела", 10) == "Привет мир…"
+    assert page_title("one two three", 4) == "one…"
+}
+
+test "audio MIME types per format" {
+    assert audio_mime("mp3") == "audio/mpeg"
+    assert audio_mime("wav") == "audio/wav"
+    assert audio_mime("m4a") == "audio/mp4"
+    assert audio_mime("opus") == "audio/ogg; codecs=opus"
+}
+
+test "the page embeds the audio and escapes the text" {
+    let page = audio_page(std.bytes.of_str("ID3abc"), "mp3", PageInfo { title: "Hi <there>", text: "a & b\n<script>", facts: ["voice X", "speed 100"] })
+    assert page.starts_with("<!DOCTYPE html>")
+    assert page.contains("src=\"data:audio/mpeg;base64,SUQzYWJj\"")
+    assert page.contains("<title>Hi &lt;there&gt;</title>")
+    assert page.contains("<p class=\"text\">a &amp; b\n&lt;script&gt;</p>")
+    assert page.contains("voice X · speed 100 · 6 bytes")
+    assert !page.contains("http")
+}
