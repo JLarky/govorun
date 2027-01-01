@@ -1,0 +1,110 @@
+namespace govorun
+
+// Where each sentence starts in the finished track, for the `--html` player.
+//
+// edge-tts reports each sentence's start and end within its own chunk (`--write-subtitles`, SRT).
+// The chunks are joined back to back, so a sentence's place in the track is its chunk's start
+// (the durations of the chunks before it, counted from their MP3 frames) plus its own offset.
+
+/// One sentence as edge-tts timed it, relative to the start of its chunk.
+pub struct Cue { start_ms: u64, end_ms: u64, text: str }
+
+/// One sentence in the joined track. `speaker` is set on the first sentence of a new speaker's
+/// turn (script names, dialogue prefixes) and empty otherwise.
+pub struct Sentence { start_ms: u64, text: str, speaker: str }
+
+/// Every sentence of the track in order, and the track's length.
+pub struct Timeline { sentences: Vec<Sentence>, total_ms: u64 }
+
+/// `HH:MM:SS,mmm` (or with `.`) as milliseconds.
+fn srt_time_ms(t: str) -> Option<u64> {
+    let parts = t.trim().replace(".", ",").split(":")
+    if parts.len() != 3 { return .None }
+    let sec = parts[2].split(",")
+    if sec.len() != 2 { return .None }
+    let h = std.num.parse_u64(parts[0]) ?? return .None
+    let m = std.num.parse_u64(parts[1]) ?? return .None
+    let s = std.num.parse_u64(sec[0]) ?? return .None
+    let ms = std.num.parse_u64(sec[1]) ?? return .None
+    .Some(((h * 60 + m) * 60 + s) * 1000 + ms)
+}
+
+/// The cues of an SRT document. Blocks it cannot read are skipped, so a format change shows up
+/// as a page without sentence marks rather than as a failed run.
+pub fn parse_srt(srt: str) -> Vec<Cue> {
+    let cues: Vec<Cue> = []
+    let lines = srt.replace("\r", "").lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].clone()
+        i = i + 1
+        if !line.contains("-->") { continue }
+        let ends = line.split("-->")
+        if ends.len() != 2 { continue }
+        let start = srt_time_ms(ends[0]) ?? continue
+        let end = srt_time_ms(ends[1]) ?? continue
+        let words: Vec<str> = []
+        while i < lines.len() && !lines[i].trim().is_empty() {
+            words.push(lines[i].trim().clone())
+            i = i + 1
+        }
+        let text = std.text.join(words, " ")
+        if !text.is_empty() { cues.push(Cue { start_ms: start, end_ms: end, text: text }) }
+    }
+    cues
+}
+
+const MPEG1_KBPS: [u64; 16] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0]
+const MPEG2_KBPS: [u64; 16] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0]
+
+/// An MPEG audio layer III file's length, from walking its frames (an ID3v2 tag in front is
+/// skipped). `.None` when no frame could be read. Edge TTS sends constant-bitrate MP3 without a
+/// Xing header, so counting frames is exact and needs no decoder.
+pub fn mp3_duration_ms(b: [u8]) -> Option<u64> {
+    let at: u64 = 0
+    if b.len >= 10 && b[0] == 73 && b[1] == 68 && b[2] == 51 {
+        let size = ((b[6] & 127).to_u64() << 21) | ((b[7] & 127).to_u64() << 14) | ((b[8] & 127).to_u64() << 7) | (b[9] & 127).to_u64()
+        at = 10 + size
+    }
+    let samples: u64 = 0
+    let rate: u64 = 0
+    while at + 4 <= b.len {
+        if b[at] != 255 || (b[at + 1] & 224) != 224 { break }
+        let version = (b[at + 1] >> 3) & 3
+        let layer = (b[at + 1] >> 1) & 3
+        let br_index = (b[at + 2] >> 4).to_u64()
+        let sr_index = ((b[at + 2] >> 2) & 3).to_u64()
+        let pad = ((b[at + 2] >> 1) & 1).to_u64()
+        if layer != 1 || version == 1 || sr_index == 3 { break }
+        let kbps = if version == 3 { MPEG1_KBPS[br_index] } else { MPEG2_KBPS[br_index] }
+        if kbps == 0 { break }
+        let base: u64 = if sr_index == 0 { 44100 } else if sr_index == 1 { 48000 } else { 32000 }
+        let sr = if version == 3 { base } else if version == 2 { base / 2 } else { base / 4 }
+        let per_frame: u64 = if version == 3 { 1152 } else { 576 }
+        at = at + per_frame / 8 * kbps * 1000 / sr + pad
+        samples = samples + per_frame
+        rate = sr
+    }
+    if samples == 0 { return .None }
+    .Some(samples * 1000 / rate)
+}
+
+/// The track's sentences: each clip's cues shifted by the length of the clips before it. A clip
+/// without cues becomes one sentence holding its job's text; a clip whose MP3 frames cannot be
+/// walked is taken to end with its last cue.
+pub fn timeline(jobs: Vec<Job>, audio: Vec<Vec<u8>>, cues: Vec<Vec<Cue>>) -> Timeline {
+    let out: Vec<Sentence> = []
+    let offset: u64 = 0
+    let last_speaker = ""
+    for i in 0..jobs.len() {
+        let mine: Vec<Cue> = if i < cues.len() && !cues[i].is_empty() { cues[i].clone() } else { [Cue { start_ms: 0, end_ms: 0, text: jobs[i].text.trim() }] }
+        let who = if jobs[i].speaker != last_speaker { jobs[i].speaker.clone() } else { "" }
+        last_speaker = jobs[i].speaker.clone()
+        for k in 0..mine.len() {
+            out.push(Sentence { start_ms: offset + mine[k].start_ms, text: mine[k].text.clone(), speaker: if k == 0 { who.clone() } else { "" } })
+        }
+        let measured: Option<u64> = if i < audio.len() { mp3_duration_ms(audio[i]) } else { .None }
+        offset = offset + (measured ?? mine[mine.len() - 1].end_ms)
+    }
+    Timeline { sentences: out, total_ms: offset }
+}

@@ -16,15 +16,20 @@ pub struct EngineError { message: str }
 /// timed out. The caller turns this into a user-facing `EngineError` (see `explain_failure`).
 pub struct JobFailure { index: u64, detail: str, timed_out: bool }
 
-/// One synthesis call: `text` spoken by `voice`.
-pub struct Job { text: str, voice: str }
+/// One synthesis call: `text` spoken by `voice`. `speaker` names who is talking (a script name
+/// or dialogue prefix), for labels on the `--html` page; empty for plain `speak`.
+pub struct Job { text: str, voice: str, speaker: str = "" }
+
+/// One job's result: its MP3 data and the sentences edge-tts timed in it (empty when edge-tts
+/// gave no timings).
+pub struct Clip { audio: Vec<u8>, cues: Vec<Cue> }
 
 /// Text to speech. The only service that reaches the network.
 pub service Speech default Speech.Edge {
     /// The full voice catalog.
     fn catalog(timeout_secs: u64) -> Vec<Voice> fails { EngineError };
-    /// MP3 bytes for each job, in job order, running at most `width` calls at once.
-    fn synthesize(jobs: Vec<Job>, rate: str, width: u64, timeout_secs: u64) -> Vec<Vec<u8>> fails { EngineError, JobFailure };
+    /// Each job's MP3 and sentence timings, in job order, running at most `width` calls at once.
+    fn synthesize(jobs: Vec<Job>, rate: str, width: u64, timeout_secs: u64) -> Vec<Clip> fails { EngineError, JobFailure };
     /// MP3 for each job written straight to stdout, one job after another.
     fn stream(jobs: Vec<Job>, rate: str, timeout_secs: u64) fails { EngineError, JobFailure };
 }
@@ -43,7 +48,7 @@ pub layer Speech.Edge: Speech needs { std.sys.Env, std.sys.Process, std.sys.Fs }
     fn catalog(timeout_secs: u64) -> Vec<Voice> fails { EngineError } {
         list_catalog(find_engine()?, timeout_secs)?
     }
-    fn synthesize(jobs: Vec<Job>, rate: str, width: u64, timeout_secs: u64) -> Vec<Vec<u8>> fails { EngineError, JobFailure } {
+    fn synthesize(jobs: Vec<Job>, rate: str, width: u64, timeout_secs: u64) -> Vec<Clip> fails { EngineError, JobFailure } {
         let e = find_engine()?
         let dir = make_temp_dir()?
         defer drop_dir(dir)
@@ -131,12 +136,16 @@ fn list_catalog(e: Engine, timeout_secs: u64) -> Vec<Voice> needs { std.sys.Proc
     voices
 }
 
-fn edge_command(e: Engine, text_path: str, voice: str, rate: str, media: Option<str>, timeout_secs: u64) -> std.sys.Command {
+fn edge_command(e: Engine, text_path: str, voice: str, rate: str, media: Option<str>, subtitles: Option<str>, timeout_secs: u64) -> std.sys.Command {
     let cmd = std.sys.command(e.edge_tts)
     let args: Vec<str> = ["--file", text_path.clone(), "--voice", voice.clone(), "--rate=$rate", "--no-progress"]
     if media is .Some(m) {
         args.push("--write-media")
         args.push(m.clone())
+    }
+    if subtitles is .Some(s) {
+        args.push("--write-subtitles")
+        args.push(s.clone())
     }
     cmd.args = args
     cmd.stderr = .Capture
@@ -161,23 +170,26 @@ fn write_job_text(dir: str, i: u64, text: str) -> str needs { std.sys.Fs } fails
 }
 
 /// Runs every job (at most `width` edge-tts processes at once) and returns each job's MP3
-/// file contents, in job order. An empty or missing file comes back empty.
-fn edge_synthesize(e: Engine, jobs: Vec<Job>, rate: str, width: u64, timeout_secs: u64, dir: str) -> Vec<Vec<u8>> needs { std.sys.Process, std.sys.Fs } fails { EngineError, JobFailure } {
+/// file contents and sentence timings, in job order. An empty or missing MP3 comes back empty;
+/// missing or unreadable subtitles come back as no cues.
+fn edge_synthesize(e: Engine, jobs: Vec<Job>, rate: str, width: u64, timeout_secs: u64, dir: str) -> Vec<Clip> needs { std.sys.Process, std.sys.Fs } fails { EngineError, JobFailure } {
     let cmds: Vec<std.sys.Command> = []
     for i in 0..jobs.len() {
         let txt = write_job_text(dir, i, jobs[i].text)?
-        cmds.push(edge_command(e, txt, jobs[i].voice, rate, .Some(job_file(dir, i, "mp3")), timeout_secs))
+        cmds.push(edge_command(e, txt, jobs[i].voice, rate, .Some(job_file(dir, i, "mp3")), .Some(job_file(dir, i, "srt")), timeout_secs))
     }
     let outs = std.sys.run_batch(cmds, width) catch {
         std.sys.IoError { kind, .. } => fail EngineError { message: "could not start edge-tts: ${std.text.show(kind)}" },
     }
-    let clips: Vec<Vec<u8>> = []
+    let clips: Vec<Clip> = []
     for i in 0..outs.len() {
         let o = outs[i].clone()
         if o.timed_out || !ok_exit(o.status) {
             fail JobFailure { index: i, detail: last_line(o.stderr), timed_out: o.timed_out }
         }
-        clips.push(std.sys.Fs.read(job_file(dir, i, "mp3")) ?? [])
+        let audio = std.sys.Fs.read(job_file(dir, i, "mp3")) ?? []
+        let cues = parse_srt(std.sys.Fs.read_text(job_file(dir, i, "srt")) ?? "")
+        clips.push(Clip { audio: audio, cues: cues })
     }
     clips
 }
@@ -186,7 +198,7 @@ fn edge_synthesize(e: Engine, jobs: Vec<Job>, rate: str, width: u64, timeout_sec
 fn edge_stream(e: Engine, jobs: Vec<Job>, rate: str, timeout_secs: u64, dir: str) needs { std.sys.Process, std.sys.Fs } fails { EngineError, JobFailure } {
     for i in 0..jobs.len() {
         let txt = write_job_text(dir, i, jobs[i].text)?
-        let cmd = edge_command(e, txt, jobs[i].voice, rate, .None, timeout_secs)
+        let cmd = edge_command(e, txt, jobs[i].voice, rate, .None, .None, timeout_secs)
         cmd.stdout = .Inherit
         let o = run_captured(cmd, "edge-tts")?
         if o.timed_out || !ok_exit(o.status) {

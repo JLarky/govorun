@@ -12,6 +12,8 @@ pub enum Tts {
     SynthesizeScript(ScriptArgs),
     /// List eligible system voices as tab-separated rows
     Voices(VoicesArgs),
+    /// Print an agent skill (SKILL.md) for using tts in T3 Code
+    Skill(SkillArgs),
 }
 
 @derive(cli.Command)
@@ -45,6 +47,9 @@ pub struct SpeakArgs {
     stream: bool,
     /// Buffer and validate before writing raw bytes to stdout
     buffered_stdout: bool,
+    /// Write a self-contained HTML page with the audio embedded instead of raw audio
+    @cli.Command(conflicts: "stream")
+    html: bool,
     /// HTTP timeout in seconds
     @cli.Command(default: "120")
     timeout_secs: u64,
@@ -77,7 +82,12 @@ pub struct ScriptArgs {
     /// Language code
     @cli.Command(value_name: "CODE", default: "en")
     language: str,
+    /// Write a self-contained HTML page with the audio embedded instead of raw audio
+    html: bool,
 }
+
+@derive(Copy, cli.Command)
+pub struct SkillArgs {}
 
 @derive(cli.Command)
 pub struct VoicesArgs {
@@ -130,7 +140,7 @@ pub const PROG: str = "tts"
 /// Whether `word` names a subcommand (for the unrecognized-subcommand check).
 pub fn is_subcommand(word: str) -> bool {
     match word {
-        "speak" | "synthesize-script" | "voices" => true,
+        "speak" | "synthesize-script" | "voices" | "skill" => true,
         _ => false,
     }
 }
@@ -142,6 +152,9 @@ pub const DEFAULT_CONCURRENCY: u64 = 4
 pub fn default_output(format: str) -> str {
     "tts-output.$format"
 }
+
+/// Default output path for `speak --html`.
+pub const DEFAULT_HTML_OUTPUT: str = "tts-output.html"
 
 /// A runtime or validation failure: `Error: <msg>` on stderr, exit code 1.
 fn fail_msg(msg: str) -> u8 needs { std.sys.Stdio } {
@@ -179,15 +192,17 @@ pub enum Sink { File(str), Stream, Buffered }
 
 /// Synthesizes `jobs` and delivers them to `sink` in `format`. Nothing is written to the
 /// output path unless every chunk came back as MP3.
-fn deliver(jobs: Vec<Job>, rate: str, width: u64, timeout_secs: u64, format: str, sink: Sink) -> u8 needs { Speech, Transcoder, std.sys.Fs, std.sys.Stdio } {
-    let done = try produce(jobs, rate, width, timeout_secs, format, sink)
+fn deliver(jobs: Vec<Job>, rate: str, width: u64, timeout_secs: u64, format: str, sink: Sink, page: Option<PageInfo>) -> u8 needs { Speech, Transcoder, std.sys.Fs, std.sys.Stdio } {
+    let done = try produce(jobs, rate, width, timeout_secs, format, sink, page)
     match done {
         .Ok(code) => code,
         .Err(e) => fail_msg(e.message),
     }
 }
 
-fn produce(jobs: Vec<Job>, rate: str, width: u64, timeout_secs: u64, format: str, sink: Sink) -> u8 needs { Speech, Transcoder, std.sys.Fs, std.sys.Stdio } fails { EngineError } {
+/// With `page`, the audio is wrapped in a self-contained HTML page (see html.blood), with each
+/// sentence's place in the track (see timing.blood), before it goes to the sink.
+fn produce(jobs: Vec<Job>, rate: str, width: u64, timeout_secs: u64, format: str, sink: Sink, page: Option<PageInfo>) -> u8 needs { Speech, Transcoder, std.sys.Fs, std.sys.Stdio } fails { EngineError } {
     if sink is .Stream {
         if format == "mp3" {
             Speech.stream(jobs, rate, timeout_secs) catch {
@@ -201,8 +216,15 @@ fn produce(jobs: Vec<Job>, rate: str, width: u64, timeout_secs: u64, format: str
         JobFailure { index, detail, timed_out } => fail explain_failure(jobs[index].voice, detail, timed_out, timeout_secs),
         _ => ?,
     }
-    let mp3 = join_clips(jobs, clips)?
-    let audio = if format == "mp3" { mp3 } else { Transcoder.convert(mp3, format)? }
+    let parts: Vec<Vec<u8>> = []
+    let cues: Vec<Vec<Cue>> = []
+    for c in clips {
+        parts.push(c.audio.clone())
+        cues.push(c.cues.clone())
+    }
+    let mp3 = join_clips(jobs, parts)?
+    let converted = if format == "mp3" { mp3 } else { Transcoder.convert(mp3, format)? }
+    let audio = if page is .Some(info) { std.bytes.of_str(audio_page(converted, format, info, timeline(jobs, parts, cues))) } else { converted }
     match sink {
         .File(path) => {
             std.sys.Fs.write_atomic(path, audio) catch {
@@ -279,15 +301,28 @@ pub fn speak(a: SpeakArgs) -> u8 needs { Speech, Transcoder, std.sys.Fs, std.sys
     }
     if turns.is_empty() { return fail_msg("text is empty") }
     let jobs: Vec<Job> = []
-    for t in turns { jobs.push(Job { text: t.text.clone(), voice: t.voice.clone() }) }
+    for t in turns { jobs.push(Job { text: t.text.clone(), voice: t.voice.clone(), speaker: t.speaker.clone() }) }
     let sink = if a.buffered_stdout {
         Sink.Buffered
     } else if a.stream {
         Sink.Stream
+    } else if a.html {
+        Sink.File(a.output.clone() ?? DEFAULT_HTML_OUTPUT)
     } else {
         Sink.File(a.output.clone() ?? default_output(a.format))
     }
-    deliver(jobs, rate_for(a.speed), DEFAULT_CONCURRENCY, a.timeout_secs, a.format, sink)
+    let page: Option<PageInfo> = if a.html {
+        let facts: Vec<str> = []
+        let used: Vec<str> = []
+        for j in jobs { if !used.contains(j.voice) { used.push(j.voice.clone()) } }
+        facts.push("voice ${std.text.join(used, ", ")}")
+        facts.push("speed ${a.speed}")
+        facts.push(a.format.clone())
+        .Some(PageInfo { title: page_title(text, 60), facts: facts })
+    } else {
+        .None
+    }
+    deliver(jobs, rate_for(a.speed), DEFAULT_CONCURRENCY, a.timeout_secs, a.format, sink, page)
 }
 
 /// `synthesize-script`: `Name: text` lines, chunked by `--chunk-size`, run `--concurrency`
@@ -320,10 +355,17 @@ pub fn synthesize_script(a: ScriptArgs) -> u8 needs { Speech, Transcoder, std.sy
     let jobs: Vec<Job> = []
     for t in turns {
         for chunk in split_text(t.text, a.chunk_size) {
-            jobs.push(Job { text: chunk.clone(), voice: t.voice.clone() })
+            jobs.push(Job { text: chunk.clone(), voice: t.voice.clone(), speaker: t.speaker.clone() })
         }
     }
-    deliver(jobs, rate_for(a.speed), width, a.timeout_secs, a.format, Sink.File(a.output.clone()))
+    let page: Option<PageInfo> = if a.html {
+        let cast: Vec<str> = []
+        for i in 0..names.len() { cast.push("${names[i]}=${voices[i]}") }
+        .Some(PageInfo { title: std.path.file_name(a.script) ?? a.script.clone(), facts: ["speakers ${std.text.join(cast, ", ")}", "speed ${a.speed}", a.format.clone()] })
+    } else {
+        .None
+    }
+    deliver(jobs, rate_for(a.speed), width, a.timeout_secs, a.format, Sink.File(a.output.clone()), page)
 }
 
 /// `voices`: the live Edge catalog, filtered.
@@ -339,13 +381,15 @@ pub fn voices(a: VoicesArgs) -> u8 needs { Speech, std.sys.Stdio } fails { std.s
 }
 
 /// The live program: `Speech.Edge` and `Transcoder.Ffmpeg` (the services' default layers).
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, Speech, Transcoder } fails { std.sys.IoError, std.Malformed } {
-    run(std.os.args())?
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, Speech, Transcoder } fails { std.sys.IoError, std.Malformed } {
+    let program = std.sys.Process.self_path() ?? PROG
+    run_as(std.os.args(), program)?
 }
 
-/// Runs `tts` with `args` (argv without the program name). The name in help and errors is
-/// fixed by the `Tts` header, not the executable's file name.
-pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, Speech, Transcoder } fails { std.sys.IoError, std.Malformed } {
+/// Runs `tts` with `args` (argv without the program name). `program` is how `tts skill` tells
+/// agents to run this binary. The name in help and errors is fixed by the `Tts` header, not the
+/// executable's file name.
+pub fn run_as(args: Vec<str>, program: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, Speech, Transcoder } fails { std.sys.IoError, std.Malformed } {
     if args.len() > 0 {
         let first = args[0].clone()
         if !first.starts_with("-") && !is_subcommand(first) {
@@ -362,5 +406,9 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, Speech, Tran
         .Speak(a) => speak(a)?,
         .SynthesizeScript(a) => synthesize_script(a),
         .Voices(a) => voices(a)?,
+        .Skill(_) => {
+            std.sys.Stdio.write_out(skill_text(program))?
+            0
+        },
     }
 }

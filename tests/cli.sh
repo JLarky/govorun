@@ -42,6 +42,9 @@ expect "speak --help exits 0" 0 -- speak --help
 grep -qx "Usage: tts speak \[OPTIONS\]" out.bin && ok "speak help names program tts" || bad "speak help names program tts"
 expect "voices -h exits 0" 0 -- voices -h
 expect "synthesize-script --help exits 0" 0 -- synthesize-script --help
+expect "skill exits 0" 0 -- skill
+head -2 out.bin | tr '\n' '|' | grep -qx -- '---|name: tts|' && ok "skill starts with SKILL.md front matter" || bad "skill starts with SKILL.md front matter"
+grep -qxF "$(realpath "$BIN")" out.bin && ok "skill names this binary's real path" || { bad "skill names this binary's real path"; grep -n '^/' out.bin; }
 
 # reference exit-code parity: validation errors exit 1 with plain messages
 expect "speed 0 exits 1" 1 -- speak --text hi --speed 0 --output x.mp3
@@ -73,6 +76,7 @@ err_has "missing value error" "a value is required for '--text <TEXT>'"
 expect "non-numeric speed exits 2" 2 -- speak --text hi --speed fast
 expect "--text with --text-stdin exits 2" 2 -- speak --text a --text-stdin
 expect "voices --gender X exits 2" 2 -- voices --gender X
+expect "--html with --stream exits 2" 2 -- speak --text hi --html --stream
 expect "script missing --speaker exits 2" 2 -- synthesize-script --script s --output d.mp3
 err_has "missing --speaker usage names tts" "Usage: tts synthesize-script"
 expect "script missing --script exits 2" 2 -- synthesize-script --speaker A=v --output d.mp3
@@ -142,6 +146,20 @@ engine_checks() {
 
   expect "--format wav exits 0" 0 -- speak --text "Wave file." --format wav --output w.wav
   [ "$(fmt w.wav)" = wav ] && ok "--format wav is a WAV file" || bad "--format wav is a WAV file"
+
+  # --html: one self-contained page; its embedded audio must be the real, playable MP3, and
+  # every sentence must be placed inside it, in order
+  expect "--html exits 0" 0 -- speak --text "Hello <html> page. It has two sentences." --html
+  [ -s tts-output.html ] && head -1 tts-output.html | grep -qx '<!DOCTYPE html>' && ok "--html writes ./tts-output.html" || bad "--html writes ./tts-output.html"
+  sed -n "s/.*src='data:audio\/mpeg;base64,\([^']*\)'.*/\1/p" tts-output.html | base64 -d > from-html.mp3 2>/dev/null
+  valid_mp3 "--html embeds a valid MP3" from-html.mp3
+  grep -q 'Hello &lt;html&gt; page.' tts-output.html && ok "--html escapes the text" || bad "--html escapes the text"
+  ! grep -Eq "(src|href)=['\"]https?:" tts-output.html && ok "--html page loads nothing from the network" || bad "--html page loads nothing from the network"
+  marks=$(grep -o "<span class='s' data-t='[0-9.]*'" tts-output.html | sed "s/.*data-t='//; s/'//" | tr '\n' ' ')
+  length=$(ffprobe -v error -show_entries format=duration -of csv=p=0 from-html.mp3 2>/dev/null)
+  echo "$marks" | awk -v len="${length:-0}" '{ exit !(NF == 2 && $1 < 1 && $2 > $1 + 0.5 && $2 < len - 0.3) }' \
+    && ok "--html places both sentences inside the audio, in order" || bad "--html places both sentences inside the audio, in order (marks: $marks, audio ${length}s)"
+  rm -f tts-output.html from-html.mp3
 
   # how edge-tts fails, which explain_failure relies on (live, the unknown voice takes ~5 s:
   # edge-tts waits for Edge to close the connection)

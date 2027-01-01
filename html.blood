@@ -1,0 +1,219 @@
+namespace govorun
+
+// `--html`: the audio in one self-contained HTML page. It loads nothing from the network, so it
+// opens from disk, can be mailed, or is shown by tools that render HTML inline (T3 Code threads).
+//
+// The page is a player for one embedded track (a data: URI in the output format): play/pause, a
+// timeline, speed and download. Under it, a short read-only strip of the text follows along and
+// highlights the sentence being spoken; "Show text" opens the whole text in a modal <dialog>,
+// where a sentence can be clicked to play from there. Sentence starts come from timing.blood.
+// Colours use the host's CSS variables when it has them (T3 Code's --foreground, --primary, ...)
+// and fall back to the browser's own light or dark scheme.
+//
+// HTML attributes use single quotes (html_escape escapes both quote kinds) so the template needs
+// no escaping here; the CSS and script are raw strings.
+
+/// What the page says about the audio.
+pub struct PageInfo {
+    /// Heading, e.g. the first words of the text or the script's file name.
+    title: str,
+    /// Short facts, e.g. ["voice en-US-EmmaMultilingualNeural", "speed 100"].
+    facts: Vec<str>,
+}
+
+/// MIME type for an output format, for the data: URI.
+pub fn audio_mime(format: str) -> str {
+    match format {
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "opus" => "audio/ogg; codecs=opus",
+        "flac" => "audio/flac",
+        "aac" => "audio/aac",
+        "m4a" => "audio/mp4",
+        _ => "application/octet-stream",
+    }
+}
+
+/// `s` with the five HTML-significant characters escaped, safe in text and quoted attributes.
+/// They are all ASCII, so working on UTF-8 bytes leaves every other character intact.
+pub fn html_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(s) {
+        match b {
+            38 => out.push_str("&amp;"),
+            60 => out.push_str("&lt;"),
+            62 => out.push_str("&gt;"),
+            34 => out.push_str("&quot;"),
+            39 => out.push_str("&#39;"),
+            _ => out.push_byte(b),
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// A heading from the text: its first `limit` characters (whitespace collapsed), with "…" when
+/// it was cut.
+pub fn page_title(text: str, limit: u64) -> str {
+    let words = std.text.join(words_of(text), " ")
+    if char_len(words) <= limit { return words }
+    let end = loop (at: u64 = 0, n: u64 = 0) {
+        if n == limit || at >= words.len() { break at }
+        continue(at + std.text.decode_char(words, at).len, n + 1)
+    }
+    "${words[0..end].trim()}…"
+}
+
+/// `ms` as seconds with three decimals, for data-t.
+fn seconds_text(ms: u64) -> str {
+    let frac = "${ms % 1000}"
+    let padded = loop (f: str = frac) {
+        if f.len() >= 3 { break f }
+        continue("0$f")
+    }
+    "${ms / 1000}.$padded"
+}
+
+/// `ms` as m:ss.
+pub fn clock_text(ms: u64) -> str {
+    let s = ms / 1000
+    let sec = s % 60
+    "${s / 60}:${if sec < 10 { "0" } else { "" }}$sec"
+}
+
+/// The sentences as spans of class `cls`, each with its start in data-t; a new speaker's turn
+/// starts on a new line with the speaker's name.
+fn sentence_spans(t: Timeline, cls: str) -> str {
+    let out = ""
+    for i in 0..t.sentences.len() {
+        let s = t.sentences[i].clone()
+        if !s.speaker.is_empty() {
+            if i > 0 { out.push("<br>") }
+            out.push("<b class='who'>${html_escape(s.speaker)}</b> ")
+        } else if i > 0 {
+            out.push(" ")
+        }
+        out.push("<span class='$cls' data-t='${seconds_text(s.start_ms)}' title='${clock_text(s.start_ms)}'>${html_escape(s.text)}</span>")
+    }
+    out
+}
+
+const PLAY_ICON: str = "<svg viewBox='0 0 24 24'><path d='M7 4v16l13-8z'/></svg>"
+
+/// The page for `audio` in `format`, with `t` giving the sentences and the track's length.
+pub fn audio_page(audio: [u8], format: str, info: PageInfo, t: Timeline) -> str {
+    let title = html_escape(info.title)
+    let facts: Vec<str> = []
+    for f in info.facts { facts.push(html_escape(f)) }
+    facts.push(if t.sentences.len() == 1 { "1 sentence" } else { "${t.sentences.len()} sentences" })
+    facts.push(clock_text(t.total_ms))
+    let data = std.enc.base64_str(audio, std.enc.Base64.Standard)
+    let mime = html_escape(audio_mime(format))
+    "<!DOCTYPE html>
+<html lang='en'>
+<head>
+<meta charset='utf-8'>
+<meta name='viewport' content='width=device-width, initial-scale=1'>
+<meta name='generator' content='govorun tts'>
+<title>$title</title>
+<style>
+$PAGE_CSS</style>
+</head>
+<body>
+<main class='tts'>
+<div><h1>$title</h1><div class='meta'>${std.text.join(facts, " · ")}</div></div>
+<div class='player'>
+<button class='play' data-play aria-label='Play'>$PLAY_ICON</button>
+<div><div class='bar' id='bar'><div class='fill' id='fill'></div></div><div class='time now'>0:00 / ${clock_text(t.total_ms)}</div></div>
+<div class='tools'><button class='btn' id='rate' title='Playback speed'>1×</button><a class='btn' id='dl' download='speech.${html_escape(format)}' href='#' title='Download the audio'>↓ ${html_escape(format)}</a></div>
+</div>
+<div class='peek' id='peek' aria-hidden='true'><p class='text'>${sentence_spans(t, "s")}</p></div>
+<div class='foot'><button class='btn' id='show' commandfor='full' command='show-modal'>Show text</button>
+<span class='keys'><kbd>space</kbd> play/pause · <kbd>←</kbd><kbd>→</kbd> 5 s · <kbd>[</kbd><kbd>]</kbd> sentence</span></div>
+<dialog id='full' closedby='any' aria-label='Full text'>
+<div class='dhead'><button class='play small' data-play aria-label='Play'>$PLAY_ICON</button><span class='time now'>0:00 / ${clock_text(t.total_ms)}</span><button class='btn' commandfor='full' command='close' aria-label='Close'>✕</button></div>
+<div class='dbody' id='dbody'><p class='text'>${sentence_spans(t, "d")}</p></div>
+</dialog>
+<audio id='a' preload='auto' src='data:$mime;base64,$data'></audio>
+</main>
+<script>
+$PAGE_JS</script>
+</body>
+</html>
+"
+}
+
+const PAGE_CSS: str = r#":root { color-scheme: light dark; --fg: var(--foreground, CanvasText); --mute: var(--muted-foreground, GrayText);
+  --line: color-mix(in srgb, var(--fg) 14%, transparent); --soft: color-mix(in srgb, var(--fg) 6%, transparent);
+  --accent: var(--primary, #4f7cff); --hl: color-mix(in srgb, var(--accent) 22%, transparent); --mono: var(--font-mono, ui-monospace, monospace); }
+body { margin: 0; font-family: var(--font-sans, system-ui, sans-serif); color: var(--fg); }
+.tts { max-width: 720px; display: grid; gap: 12px; }
+h1 { margin: 0 0 4px; font-size: 16px; font-weight: 600; }
+.meta, .time, .keys { font: 12px var(--mono); color: var(--mute); }
+.player { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 12px; padding: 10px 12px;
+  border: 1px solid var(--line); border-radius: 12px; background: var(--soft); }
+.play { width: 40px; height: 40px; flex: none; border-radius: 50%; border: 0; background: var(--accent); color: #fff; display: grid; place-items: center; cursor: pointer; }
+.play.small { width: 32px; height: 32px; }
+.play svg { width: 18px; height: 18px; fill: currentColor; }
+.bar { position: relative; height: 8px; border-radius: 4px; background: var(--line); cursor: pointer; }
+.bar .fill { position: absolute; inset: 0 auto 0 0; width: 0; border-radius: 4px; background: var(--accent); }
+.player .time { margin-top: 6px; }
+.btn { font: 12px var(--mono); color: var(--fg); text-decoration: none; border: 1px solid var(--line); background: transparent;
+  border-radius: 8px; padding: 5px 8px; cursor: pointer; }
+.tools { display: flex; gap: 6px; }
+.peek { max-height: 120px; overflow: hidden; margin-right: 15%; padding: 12px 16px; border: 1px solid var(--line); border-radius: 12px;
+  background: var(--soft); pointer-events: none; user-select: none;
+  mask-image: linear-gradient(transparent, #000 14px, #000 calc(100% - 14px), transparent); }
+.text { margin: 0; font-size: 15px; line-height: 1.7; }
+.who { font-weight: 600; }
+.s, .d { border-radius: 4px; -webkit-box-decoration-break: clone; box-decoration-break: clone; transition: background-color .15s; }
+.on { background: var(--hl); }
+.foot { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+@media (pointer: coarse) { .keys { display: none; } }
+kbd { border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; }
+dialog { width: min(680px, calc(100% - 24px)); max-height: calc(100% - 16px); padding: 0; box-sizing: border-box;
+  border: 1px solid var(--line); border-radius: 14px; color: var(--fg); background: var(--popover, var(--background, Canvas)); }
+dialog[open] { display: flex; flex-direction: column; }
+dialog::backdrop { background: rgb(0 0 0 / .45); }
+.dhead { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-bottom: 1px solid var(--line); }
+.dhead .time { flex: 1; }
+.dbody { overflow-y: auto; overscroll-behavior: contain; padding: 14px 18px; }
+.d { cursor: pointer; }
+.d:hover { background: var(--soft); }
+.d.on { background: var(--hl); }
+"#
+
+const PAGE_JS: str = r#"const a=document.getElementById('a'),el=id=>document.getElementById(id),all=s=>[...document.querySelectorAll(s)];
+const peek=all('.s'),full=all('.d'),marks=peek.map(r=>+r.dataset.t),dlg=el('full'),body=el('dbody'),box=el('peek');
+const fmt=s=>Math.floor(s/60)+':'+String(Math.floor(s%60)).padStart(2,'0');
+let rates=[1,1.25,1.5,2,0.75],r=0,last=-1,held=0,auto=false;
+el('dl').href=a.src;
+// Invoker commands (commandfor/command) where the browser has them; otherwise the same buttons by hand.
+if(!('command' in HTMLButtonElement.prototype))all('[commandfor]').forEach(b=>b.onclick=()=>b.getAttribute('command')==='show-modal'?dlg.showModal():dlg.close());
+const at=t=>{let i=0;while(i+1<marks.length&&marks[i+1]<=t+0.01)i++;return i};
+function place(sc,e,smooth){const b=sc.getBoundingClientRect(),r=e.getBoundingClientRect();
+  if(r.top>=b.top+8&&r.bottom<=b.bottom-8)return;
+  sc.scrollTo({top:Math.max(0,r.top-b.top+sc.scrollTop-Math.max(0,(sc.clientHeight-r.height)/3)),behavior:smooth?'smooth':'instant'})}
+// The reader scrolling the dialog pauses following for 4 s.
+body.addEventListener('scroll',()=>{if(!auto)held=Date.now()});
+function show(i,step){place(box,peek[i],step);
+  if(dlg.open&&(Date.now()-held>4000||!step)){auto=true;place(body,full[i],step);setTimeout(()=>auto=false,step?600:50)}}
+function paint(){const i=at(a.currentTime);
+  if(peek.length&&i!==last){const step=i===last+1;peek[last]?.classList.remove('on');full[last]?.classList.remove('on');
+    peek[i].classList.add('on');full[i].classList.add('on');last=i;show(i,step)}
+  el('fill').style.width=(a.duration?a.currentTime/a.duration*100:0)+'%';
+  all('.now').forEach(n=>n.textContent=fmt(a.currentTime)+' / '+(isFinite(a.duration)?fmt(a.duration):'–'))}
+a.addEventListener('loadedmetadata',paint);
+a.addEventListener('timeupdate',paint);
+const icon=p=>all('[data-play] path').forEach(x=>x.setAttribute('d',p?'M6 4h4v16H6zM14 4h4v16h-4z':'M7 4v16l13-8z'));
+a.addEventListener('play',()=>icon(true));a.addEventListener('pause',()=>icon(false));
+const seek=(t,play)=>{a.currentTime=Math.max(0,Math.min(t,a.duration||t));if(play)a.play();paint()};
+all('[data-play]').forEach(b=>b.onclick=()=>a.paused?a.play():a.pause());
+el('rate').onclick=()=>{r=(r+1)%rates.length;a.playbackRate=rates[r];el('rate').textContent=rates[r]+'×'};
+el('bar').onclick=e=>{const b=el('bar').getBoundingClientRect();seek((e.clientX-b.left)/b.width*a.duration,true)};
+full.forEach((s,i)=>s.onclick=()=>{held=0;seek(marks[i],true)});
+dlg.addEventListener('toggle',e=>{if(e.newState==='open'&&last>=0){held=0;place(body,full[last],false)}});
+addEventListener('keydown',e=>{if(e.target.closest&&e.target.closest('button,a'))return;
+  if(e.key===' '){e.preventDefault();a.paused?a.play():a.pause()}else if(e.key==='ArrowRight')seek(a.currentTime+5);else if(e.key==='ArrowLeft')seek(a.currentTime-5);
+  else if(e.key===']')seek(marks[Math.min(at(a.currentTime)+1,marks.length-1)],!a.paused);else if(e.key==='[')seek(marks[Math.max(at(a.currentTime)-1,0)],!a.paused)});
+"#

@@ -5,12 +5,19 @@ namespace govorun
 //
 // `Speech.Fake` returns a readable stand-in for MP3 data, "ID3|<voice>|<rate>|<text>\n" per job,
 // so a test can see which voice, rate and text reached the engine, and in what order. Its
+// sentence timings give every sentence (split at ". ") one second; the stand-in has no MP3
+// frames, so each clip is as long as its last sentence's end. Its
 // failures mimic edge-tts: the voice "garbage" is malformed, voices missing from its catalog get
 // no audio, and markers in the text force the other failures:
 //   [timeout]  the call times out
 //   [silent]   the call succeeds with an empty file
 //   [junk]     the call succeeds with data that is not MP3
 //   [boom]     the call fails with stderr "boom"
+
+/// `run_as` for a `tts` found on PATH.
+fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, Speech, Transcoder } fails { std.sys.IoError, std.Malformed } {
+    run_as(args, PROG)?
+}
 
 fn fake_catalog() -> Vec<Voice> {
     parse_catalog("en-GB-OliverNeural\tMale\ten-GB\tEnglish (United Kingdom)\tFriendly, Positive\nen-US-EmmaMultilingualNeural\tFemale\ten-US\tEnglish (United States)\tCheerful, Clear, Conversational\nru-RU-SvetlanaNeural\tFemale\tru-RU\tRussian (Russia)\tFriendly, Positive\n")
@@ -30,11 +37,23 @@ fn fake_clip(i: u64, job: Job, rate: str) -> Vec<u8> fails { JobFailure } {
     std.bytes.of_str("ID3|${job.voice}|$rate|${job.text}\n")
 }
 
+fn fake_cues(text: str) -> Vec<Cue> {
+    let cues: Vec<Cue> = []
+    let parts = text.replace("\n", " ").split(". ")
+    for k in 0..parts.len() {
+        let t = parts[k].trim()
+        if t.is_empty() { continue }
+        let n = cues.len()
+        cues.push(Cue { start_ms: n * 1000, end_ms: n * 1000 + 900, text: if k + 1 < parts.len() { "$t." } else { t } })
+    }
+    cues
+}
+
 layer Speech.Fake: Speech needs { std.sys.Stdio } {
     fn catalog(timeout_secs: u64) -> Vec<Voice> fails { EngineError } { fake_catalog() }
-    fn synthesize(jobs: Vec<Job>, rate: str, width: u64, timeout_secs: u64) -> Vec<Vec<u8>> fails { EngineError, JobFailure } {
-        let clips: Vec<Vec<u8>> = []
-        for i in 0..jobs.len() { clips.push(fake_clip(i, jobs[i], rate)?) }
+    fn synthesize(jobs: Vec<Job>, rate: str, width: u64, timeout_secs: u64) -> Vec<Clip> fails { EngineError, JobFailure } {
+        let clips: Vec<Clip> = []
+        for i in 0..jobs.len() { clips.push(Clip { audio: fake_clip(i, jobs[i], rate)?, cues: fake_cues(jobs[i].text) }) }
         clips
     }
     fn stream(jobs: Vec<Job>, rate: str, timeout_secs: u64) fails { EngineError, JobFailure } {
@@ -50,7 +69,7 @@ layer Speech.Fake: Speech needs { std.sys.Stdio } {
 /// Edge TTS unreachable: every call fails before any audio.
 layer Speech.Down: Speech {
     fn catalog(timeout_secs: u64) -> Vec<Voice> fails { EngineError } { fail EngineError { message: "could not list Edge voices: network is down" } }
-    fn synthesize(jobs: Vec<Job>, rate: str, width: u64, timeout_secs: u64) -> Vec<Vec<u8>> fails { EngineError, JobFailure } {
+    fn synthesize(jobs: Vec<Job>, rate: str, width: u64, timeout_secs: u64) -> Vec<Clip> fails { EngineError, JobFailure } {
         fail JobFailure { index: 0, detail: "aiohttp.client_exceptions.ClientConnectorError: network is down", timed_out: false }
     }
     fn stream(jobs: Vec<Job>, rate: str, timeout_secs: u64) fails { EngineError, JobFailure } {
@@ -278,5 +297,82 @@ test "voices reports an unreachable engine" {
         assert run(["voices"])? == 1
         assert err_text() == "Error: could not list Edge voices: network is down\n"
         assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+    }
+}
+
+// ---- --html ----
+
+fn b64(s: str) -> str { std.enc.base64_str(std.bytes.of_str(s), std.enc.Base64.Standard) }
+
+test "speak --html writes a page with the audio embedded to tts-output.html" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Speech.Fake, Transcoder.Fake } {
+        assert run(["speak", "--text", "Hello <world> & co.", "--html"])? == 0
+        let page = file_text(DEFAULT_HTML_OUTPUT)
+        assert page.contains("src='data:audio/mpeg;base64,${b64(clip(EMMA, "+0%", "Hello <world> & co."))}'")
+        assert page.contains("<title>Hello &lt;world&gt; &amp; co.</title>")
+        assert page.contains("voice $EMMA · speed 100 · mp3 · 1 sentence · 0:00")
+        assert page.contains("<span class='s' data-t='0.000' title='0:00'>Hello &lt;world&gt; &amp; co.</span>")
+        assert page.contains("<span class='d' data-t='0.000' title='0:00'>Hello &lt;world&gt; &amp; co.</span>")
+        assert !has_file(default_output("mp3"))
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+    }
+}
+
+test "speak --html honours --output, --format and --buffered-stdout" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Speech.Fake, Transcoder.Fake } {
+        assert run(["speak", "--text", "Wave.", "--html", "--format", "wav", "--output", "/w.html"])? == 0
+        assert file_text("/w.html").contains("src='data:audio/wav;base64,${b64("WAV:${clip(EMMA, "+0%", "Wave.")}")}'")
+        assert file_text("/w.html").contains("download='speech.wav'")
+        assert run(["speak", "--text", "Out.", "--html", "--buffered-stdout"])? == 0
+        assert out_text().starts_with("<!DOCTYPE html>")
+        assert out_text().contains(b64(clip(EMMA, "+0%", "Out.")))
+    }
+}
+
+test "speak --html lists both voices of a dialogue" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Speech.Fake, Transcoder.Fake } {
+        assert run(["speak", "--text", "A: Hi.\nB: Yo.", "--voice-prefix", "A: ", "--voice2", OLIVER, "--voice-prefix2", "B: ", "--html"])? == 0
+        let page = file_text(DEFAULT_HTML_OUTPUT)
+        assert page.contains("voice $EMMA, $OLIVER · speed 100")
+        assert page.contains("<b class='who'>A</b> <span class='s' data-t='0.000' title='0:00'>Hi.</span><br><b class='who'>B</b> <span class='s' data-t='0.900' title='0:00'>Yo.</span>")
+    }
+}
+
+test "speak --html places every sentence after the ones before it" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Speech.Fake, Transcoder.Fake } {
+        assert run(["speak", "--text", "One. Two. Three.", "--html"])? == 0
+        let page = file_text(DEFAULT_HTML_OUTPUT)
+        assert page.contains("<span class='s' data-t='0.000' title='0:00'>One.</span> <span class='s' data-t='1.000' title='0:01'>Two.</span> <span class='s' data-t='2.000' title='0:02'>Three.</span>")
+        assert page.contains("mp3 · 3 sentences · 0:02")
+        assert !page.contains("class='who'")
+    }
+}
+
+test "a failed speak --html writes no page" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Speech.Fake, Transcoder.Fake } {
+        assert run(["speak", "--text", "[silent]", "--html"])? == 1
+        assert !has_file(DEFAULT_HTML_OUTPUT)
+    }
+}
+
+test "synthesize-script --html shows the script and speakers" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Speech.Fake, Transcoder.Fake } {
+        std.sys.Fs.write("/talk.txt", std.bytes.of_str("Ann: Hello.\nBob: Hi!\n"))?
+        assert run(["synthesize-script", "--script", "/talk.txt", "--speaker", "Ann=default", "--speaker", "Bob=$OLIVER", "--output", "/talk.html", "--html"])? == 0
+        let page = file_text("/talk.html")
+        assert page.contains("<title>talk.txt</title>")
+        assert page.contains("speakers Ann=$EMMA, Bob=$OLIVER · speed 100 · mp3")
+        assert page.contains("<b class='who'>Ann</b> <span class='d' data-t='0.000' title='0:00'>Hello.</span><br><b class='who'>Bob</b> <span class='d' data-t='0.900' title='0:00'>Hi!</span>")
+        assert page.contains(b64("${clip(EMMA, "+0%", "Hello.")}${clip(OLIVER, "+0%", "Hi!")}"))
+    }
+}
+
+// ---- skill ----
+
+test "tts skill prints the skill for the running binary" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Speech.Down, Transcoder.Missing } {
+        assert run_as(["skill"], "/usr/local/bin/tts")? == 0
+        assert out_text() == skill_text("/usr/local/bin/tts")
+        assert err_text() == ""
     }
 }

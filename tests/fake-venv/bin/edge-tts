@@ -6,19 +6,21 @@
 #   - a voice not in tests/fixtures/edge-voices.tsv: the recorded exit code and error line, and
 #     the media file left behind as recorded (the real call takes ~5 s to fail; this one doesn't)
 #   - otherwise: MP3 with the recorded sample rate, channels, bit rate and ID3 choice, to
-#     --write-media or stdout, lasting the recorded seconds per word scaled by --rate
+#     --write-media or stdout, lasting the recorded seconds per word scaled by --rate, and with
+#     --write-subtitles an SRT file in the recorded shape: one cue per sentence, timed by words
 # Test hooks: text containing [hang] sleeps (for --timeout-secs), and FAKE_EDGE_LOG=<file>
 # appends "voice<TAB>rate<TAB>text" per call.
 set -u
 here=$(cd "$(dirname "$0")/../.." && pwd)
 . "$here/fixtures/edge-tts.env"
-file= voice= rate=+0% media=
+file= voice= rate=+0% media= subs=
 while [ "$#" -gt 0 ]; do
   case $1 in
     --file) file=$2; shift 2 ;;
     --voice) voice=$2; shift 2 ;;
     --rate=*) rate=${1#--rate=}; shift ;;
     --write-media) media=$2; shift 2 ;;
+    --write-subtitles) subs=$2; shift 2 ;;
     --no-progress) shift ;;
     *) echo "fake edge-tts: unsupported argument '$1'" >&2; exit 2 ;;
   esac
@@ -43,6 +45,16 @@ case $text in *"[hang]"*) sleep 30 ;; esac
 words=$(printf '%s' "$text" | wc -w)
 pct=${rate%\%}
 dur=$(awk -v w="$words" -v p="$pct" -v s="$SECONDS_PER_WORD" 'BEGIN { d = (w < 1 ? 1 : w) * s * 100 / (100 + p); printf "%.3f", d }')
+if [ -n "$subs" ]; then
+  # Sentences end at . ! or ? followed by a space (or the end); times as HH:MM:SS,mmm.
+  printf '%s\n' "$text" | tr '\n' ' ' | awk -v spw="$SECONDS_PER_WORD" -v p="$pct" -v first="$SRT_FIRST_MS" '
+    function ts(ms) { return sprintf("%02d:%02d:%02d,%03d", ms / 3600000, (ms / 60000) % 60, (ms / 1000) % 60, ms % 1000) }
+    { n = split($0, w, /[ \t]+/); cur = ""; at = first; k = 0
+      for (i = 1; i <= n; i++) { if (w[i] == "") continue
+        cur = cur == "" ? w[i] : cur " " w[i]; words++
+        if (w[i] ~ /[.!?]$/ || i == n) { len = int(words * spw * 100000 / (100 + p)); k++
+          printf "%d\n%s --> %s\n%s\n\n", k, ts(at), ts(at + len), cur; at += len; cur = ""; words = 0 } } }' > "$subs"
+fi
 id3v=0; [ "$ID3" = yes ] && id3v=3
 ffmpeg -nostdin -hide_banner -loglevel error -f lavfi -i "sine=frequency=220:sample_rate=$SAMPLE_RATE:duration=$dur" \
   -ac "$CHANNELS" -b:a "$BIT_RATE" -id3v2_version "$id3v" -write_xing 0 -f mp3 "${media:-pipe:1}" -y

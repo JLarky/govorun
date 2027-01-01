@@ -137,6 +137,8 @@ another disk with `BLOOD_CACHE_DIR=$HOME/.cache/blood-govorun`.
 ./tts speak --text "Привет!" --language ru --output ru.mp3
 echo "Hello" | ./tts speak --text-stdin --stream > hello.mp3
 ./tts speak --text "Slow down" --speed 70 --format wav --output slow.wav
+./tts speak --text "Hello" --html                       # writes ./tts-output.html with a player
+./tts skill > ~/.claude/skills/tts/SKILL.md             # teach coding agents to use tts
 ./tts voices --gender F --accent GB
 ./tts synthesize-script --script dialog.txt \
     --speaker Ann=default --speaker Bob=en-GB-OliverNeural --output dialog.mp3
@@ -225,6 +227,39 @@ exits 1 with the supported list. The name is case-sensitive (`mp3`, not `MP3`).
 - `--timeout-secs`: time limit for each edge-tts process (one per chunk), default 120. A process
   that runs past it is killed, and the run fails with exit 1.
 
+## HTML output (`--html`)
+
+`--html` (on `speak` and `synthesize-script`) writes one self-contained HTML page instead of raw
+audio. It loads nothing from the network, so it opens from disk, can be mailed, or shown by
+tools that render HTML inline. The page has:
+
+- a player for one track, embedded as a base64 `data:` URI (in `--format`): play/pause, a
+  timeline to click, playback speed (1×, 1.25×, 1.5×, 2×, 0.75×) and a download button;
+- the title, voice(s), speed, format, sentence count and length;
+- a read-only strip of the text, 120 px tall, that follows playback and highlights the sentence
+  being spoken;
+- **Show text**: the whole text in a modal `<dialog>` with its own play/pause. Click a sentence to
+  play from there. Script and dialogue pages name the speaker at each turn;
+- keys: space play/pause, ← → 5 s, `[` `]` previous/next sentence.
+
+Sentence timings come from edge-tts (`--write-subtitles`, one SRT cue per sentence, relative to
+its chunk). Each chunk's start in the joined track is the length of the chunks before it,
+counted from their MP3 frames (`timing.blood`), so the marks stay exact over long tracks.
+
+- `speak --html` writes `tts-output.html` unless `--output` is given; with `--buffered-stdout`
+  the page goes to stdout. `--html` with `--stream` is a usage error (exit 2).
+- Text from the input is HTML-escaped. Colours follow the host page's CSS variables when present
+  (`--foreground`, `--muted-foreground`, `--primary`, `--popover`, `--font-sans`, `--font-mono`),
+  else the browser's light or dark scheme.
+- The modal uses `<dialog>` with invoker commands (`commandfor`/`command`) and
+  `closedby="any"` (Esc, ✕ or a click outside closes it); a small script covers browsers without
+  invoker commands. Inside a rendered frame (T3 Code), the dialog can only be as tall as the frame.
+- Base64 makes the page about a third larger than the audio: roughly 8 KB per second of speech
+  at Edge's 48 kbps.
+- In T3 Code, a full-access thread can show the page inline by passing its path to
+  `html_render`. Other threads only accept HTML typed into the call, which limits audio to what
+  fits in it.
+
 ## Two voices in `speak`
 
 `--voice2` and `--voice-prefix2` must be given together, otherwise the run exits 1. The text is
@@ -289,6 +324,28 @@ en-US-EmmaMultilingualNeural	F	en-US	English (United States)	Cheerful, Clear, Co
 
 Repeated values of one filter are alternatives (OR); different filters combine with AND.
 
+## Agent skill (`tts skill`)
+
+`tts skill` prints an agent skill: a `SKILL.md` (YAML front matter, then Markdown) that tells a
+coding agent how to make speech with this binary and show it inline in a T3 Code thread. It
+names the binary's real path, so agents can run it even when `tts` is not on PATH. It covers:
+
+- the common commands (speak, languages, speed and formats, voices, dialogue, scripts), exit
+  codes, and that text goes to Microsoft's online service;
+- `--html`, then `html_preview` and `html_render` with the page's `path` in a full-access thread,
+  and what to do in other threads (ask for full access, pass a short page inline, or hand over
+  the file);
+- what does not work, so agents do not waste time on it (local `<audio src>` paths, `file://`,
+  audio renamed to `.png`).
+
+Install it where your agent looks for skills, for example for Claude Code:
+
+```sh
+mkdir -p ~/.claude/skills/tts && ./tts skill > ~/.claude/skills/tts/SKILL.md
+```
+
+Rerun it after moving the checkout, since the path inside changes.
+
 ## Commands and flags
 
 ```
@@ -301,6 +358,7 @@ tts <COMMAND>
 | `speak` | Synthesize text directly |
 | `synthesize-script` | Multi-speaker script file |
 | `voices` | List eligible system voices as tab-separated rows |
+| `skill` | Print an agent skill (SKILL.md) for using tts in T3 Code (govorun's own addition) |
 
 ### `speak` (also accepted at the top level)
 
@@ -318,6 +376,7 @@ tts <COMMAND>
 | `--output <OUTPUT>` | `tts-output.<format>` | Output file path |
 | `--stream` | | MP3 bytes to stdout as they arrive |
 | `--buffered-stdout` | | Check the audio, then write it to stdout |
+| `--html` | | Write an HTML page with the audio embedded; default output `tts-output.html`. Not with `--stream` |
 | `--timeout-secs <TIMEOUT_SECS>` | `120` | Time limit per edge-tts process |
 | `-h, --help` | | |
 
@@ -334,6 +393,7 @@ tts <COMMAND>
 | `--speed <1-200>` | `100` | |
 | `--timeout-secs <N>` | `300` | Time limit per edge-tts process |
 | `--language <CODE>` | `en` | Used for `Name=default` speakers |
+| `--html` | | Write an HTML page with the audio embedded to `--output` |
 | `-h, --help` | | |
 
 ## Differences from Muse `tts`
@@ -345,6 +405,7 @@ tts <COMMAND>
 - **Script format and dialogue rules** (`Name: text` lines, prefix handling) are govorun's
   design. Muse's exact script grammar was not available to copy.
 - **`--concurrency`** defaults to 4 (the reference shows no default).
+- **`--html`** and the **`skill`** command are govorun's own additions; the reference has neither.
 - **Top-level usage line.** Blood renders `Usage: tts [OPTIONS] [COMMAND]` on one line in
   `--help` and in flag errors. Muse shows two lines (`tts [OPTIONS]` and `tts <COMMAND>`). The
   unknown-subcommand error does print the two-line form.
