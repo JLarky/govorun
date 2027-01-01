@@ -14,8 +14,8 @@ description: Turn text into speech with govorun's `tts` CLI (Microsoft Edge neur
 
 # tts (govorun)
 
-`tts` turns text into MP3 with Microsoft Edge's online voices, through the edge-tts package in
-govorun's venv. In the commands below, `tts` means this binary:
+`tts` turns text into MP3 with Microsoft Edge's online neural voices. In the commands below,
+`tts` means this binary:
 
 ```
 $bin
@@ -28,19 +28,43 @@ Use that full path if `tts` is not on PATH (or is a different program there). Ru
 
 ```sh
 tts speak --text \"Hello world\" --output /abs/path/hello.mp3
-tts speak --text \"Привет!\" --language ru --output ru.mp3   # language default voice
-tts speak --text \"Slower\" --speed 80 --format wav --output slow.wav   # non-MP3 needs ffmpeg
-echo \"Long text...\" | tts speak --text-stdin --output long.mp3  # long text is chunked for you
-tts voices --search emma            # find voices; also --gender F, --accent GB, --tone warm
+tts speak --text \"Привет!\" --language ru --output ru.mp3   # that language's default voice
+tts speak --text \"Slower\" --speed 80 --output slow.mp3     # speed 1-200, default 100
+echo \"Long text...\" | tts speak --text-stdin --output long.mp3   # long text is fine
 ```
 
-- Default voice: en-US-EmmaMultilingualNeural. `--voice` takes any name from `tts voices`.
-- Two voices in one text: `--voice-prefix \"A: \" --voice2 en-GB-OliverNeural --voice-prefix2 \"B: \"`.
-- Scripts of `Name: text` lines: `tts synthesize-script --script talk.txt --speaker Ann=default --speaker Bob=en-GB-OliverNeural --output talk.mp3`.
-- Exit 0 on success. Exit 1 prints `Error: ...` (bad voice, network, engine) and writes no
-  file. Exit 2 is a usage error.
+- Default voice: `en-US-EmmaMultilingualNeural`. `--voice <id>` takes any id from the first
+  column of `tts voices` and replaces `--language` (you don't need both).
+- `--format wav|ogg|opus|flac|aac|m4a` needs ffmpeg; MP3 does not.
+- On failure `tts` exits 1, prints `Error: ...` (bad voice, network, engine) and writes no file.
+  Exit 2 is a usage error; `--help` shows the right flags.
+- To check a result: `ffprobe -v error -show_entries format=duration -of csv=p=0 out.mp3`
+  prints its length in seconds (if ffmpeg is installed; otherwise check the file is not empty).
 - The text is sent to Microsoft's online service: do not voice secrets or private data without
   the user's say-so. Needs internet access.
+
+### Pick a voice
+
+`tts voices` prints tab-separated rows: id, gender, locale, locale name, tones, and `new`
+(a Multilingual pick) or `-`. It has no `--language` flag; filter with:
+
+```sh
+tts voices --search German              # language name, voice name, locale or tone
+tts voices --accent de-DE --gender F    # full locale; also --tone warm
+```
+
+Prefer a full locale (`de-DE`, `en-GB`) for `--accent`: a bare region such as `DE` also
+matches locale names that contain it (Bangla*de*sh, *De*nmark).
+
+### Two or more voices
+
+- A script file of `Name: text` lines, one speaker per `--speaker`:
+  `tts synthesize-script --script talk.txt --speaker Ann=default --speaker Bob=en-GB-OliverNeural --output talk.mp3`.
+  With `--html`, the page's heading is the script's file name, so give it a readable name.
+- Two voices in one `speak` text: start each line with its speaker's prefix. Lines with the
+  first prefix use `--voice` (or the default voice), lines with the second use `--voice2`:
+  `tts speak --text $$'A: Hi.\\nB: Hello.' --voice-prefix \"A: \" --voice2 en-GB-OliverNeural --voice-prefix2 \"B: \" --output chat.mp3`.
+  Works with `--html`; the page's heading is then the start of the text, prefixes included.
 
 ## Show it in a T3 Code thread
 
@@ -50,28 +74,35 @@ jump there). It loads nothing from the network.
 
 1. `tts speak --text \"...\" --html --output /abs/path/tts.html` (also works for
    `synthesize-script ... --html --output talk.html`).
-2. Load the render tools if they are deferred: ToolSearch `select:mcp__t3-code__html_preview,mcp__t3-code__html_render`.
+2. Get the T3 Code tools `html_preview` and `html_render` (server `t3-code`). If your harness
+   defers tools, load them first: Claude Code: ToolSearch
+   `select:mcp__t3-code__html_preview,mcp__t3-code__html_render`; other harnesses: look them up
+   in the tool catalog by those names (Codex, for example, lists them as
+   `mcp__t3_code__html_preview` and `mcp__t3_code__html_render`).
 3. `html_preview` with `path` set to the page's absolute path; it returns `contentHeight`.
-4. `html_render` with the same `path`, a short `title`, and that height (about 330; the page
-   stays that height however long the text is). The thread now shows a playable player above
-   your reply; do not describe it.
+4. `html_render` with the same `path`, a short `title`, and `height` set to that
+   `contentHeight`. The thread now shows a playable player above your reply; do not describe
+   it.
 
-Passing `path` works only in a **full-access** thread. Elsewhere the call fails with \"only
+Passing `path` works only in a **full-access** thread. Elsewhere both tools fail with \"only
 full-access threads may pass a path\". Then either:
 
-- ask the user to switch the thread to full access (their choice), or
-- for a short clip, pass the page itself as `html` (read the file and send its contents; the
-  limit is 512,000 characters, about 60 seconds of speech at 48 kbps), or
+- pass the page's contents as `html` (instead of `path`) to both `html_preview` and
+  `html_render`, but only if your harness can hand over a file's contents without you typing
+  them: for example Cursor's `\"html\": \"$$file:/abs/path/tts.html\"`, or reading the file inside a
+  code-execution tool and passing the string on. Never retype the page yourself: it is mostly
+  base64 audio, and one wrong character breaks it. The limit is 512,000 characters, about 60
+  seconds of speech; or
+- ask the user to switch the thread to full access (their choice); or
 - give the user the page or MP3 path to open themselves.
 
-What does not work, so do not try it: `<audio src=\"/local/path.mp3\">` or `file://` URLs (the
-page runs in a sandbox that blocks local files), and renaming audio to `.png` to get it inlined
-(T3 checks that images really are images).
+Pages are about 8 KB per second of speech; by `path` they can be up to 25 MiB, about 50 minutes.
+
+Always use `--html` for this. A hand-written page with `<audio src=\"/local/path.mp3\">` or a
+`file://` URL does not play: the viewer's sandbox blocks local files.
 
 ## Notes
 
-- A page is about a third larger than its audio (about 8 KB per second of speech). A page
-  rendered from `path` can be up to 25 MiB, about 50 minutes.
 - If `tts` reports that edge-tts is missing, run `scripts/setup.sh` in the govorun checkout, or
   set GOVORUN_VENV to its venv.
 - Do not commit generated audio or pages unless the user asks.

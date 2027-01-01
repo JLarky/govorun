@@ -330,13 +330,18 @@ Repeated values of one filter are alternatives (OR); different filters combine w
 coding agent how to make speech with this binary and show it inline in a T3 Code thread. It
 names the binary's real path, so agents can run it even when `tts` is not on PATH. It covers:
 
-- the common commands (speak, languages, speed and formats, voices, dialogue, scripts), exit
-  codes, and that text goes to Microsoft's online service;
-- `--html`, then `html_preview` and `html_render` with the page's `path` in a full-access thread,
-  and what to do in other threads (ask for full access, pass a short page inline, or hand over
-  the file);
-- what does not work, so agents do not waste time on it (local `<audio src>` paths, `file://`,
-  audio renamed to `.png`).
+- the common commands (speak, languages, speed and formats, dialogue, scripts), exit codes,
+  how to check the result, and that text goes to Microsoft's online service;
+- picking a voice by language (`tts voices --search German`, `--accent de-DE`; `voices` has no
+  `--language`);
+- `--html`, then `html_preview` and `html_render` with the page's `path` and the preview's
+  `contentHeight` in a full-access thread, how to load those tools in Claude Code and other
+  harnesses, and what to do in other threads (ask for full access, pass the page inline only if
+  the harness can hand over the file's contents, or hand over the file);
+- what does not work (a hand-written page with local `<audio src>` paths or `file://`).
+
+The text was tested cold by agents on other models (Codex `gpt-6.2-sol`, Gemini Neon), who
+learned the tool only from `tts skill` and `--help`.
 
 Install it where your agent looks for skills, for example for Claude Code:
 
