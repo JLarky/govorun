@@ -1,19 +1,77 @@
 namespace govorun
 
-// The speech engine: Microsoft Edge TTS through the `edge-tts` CLI in the project venv.
-// govorun never talks to the network itself; edge-tts does.
+// The two outside-world boundaries, and their live layers:
+//
+// - `Speech`: Microsoft Edge TTS. `Speech.Edge` runs the `edge-tts` CLI from the project venv;
+//   govorun never talks to the network itself, edge-tts does.
+// - `Transcoder`: MP3 to other formats. `Transcoder.Ffmpeg` runs `ffmpeg`.
+//
+// Everything above these services (validation, voice choice, chunk checks, failure messages,
+// where the audio goes) is plain Blood code that tests run against in-memory layers.
 
 /// Why the engine could not do its job: the message to print after `Error: `.
 pub struct EngineError { message: str }
 
-/// Paths of the venv programs govorun runs.
-pub struct Engine { edge_tts: str, python: str }
+/// One synthesis call failed: the job's index, the engine's last stderr line, and whether it
+/// timed out. The caller turns this into a user-facing `EngineError` (see `explain_failure`).
+pub struct JobFailure { index: u64, detail: str, timed_out: bool }
 
-/// One edge-tts call: `text` spoken by `voice`.
+/// One synthesis call: `text` spoken by `voice`.
 pub struct Job { text: str, voice: str }
 
+/// Text to speech. The only service that reaches the network.
+pub service Speech default Speech.Edge {
+    /// The full voice catalog.
+    fn catalog(timeout_secs: u64) -> Vec<Voice> fails { EngineError };
+    /// MP3 bytes for each job, in job order, running at most `width` calls at once.
+    fn synthesize(jobs: Vec<Job>, rate: str, width: u64, timeout_secs: u64) -> Vec<Vec<u8>> fails { EngineError, JobFailure };
+    /// MP3 for each job written straight to stdout, one job after another.
+    fn stream(jobs: Vec<Job>, rate: str, timeout_secs: u64) fails { EngineError, JobFailure };
+}
+
+/// MP3 to other audio formats.
+pub service Transcoder default Transcoder.Ffmpeg {
+    /// Whether conversion can run at all (checked before any synthesis).
+    fn available() -> bool;
+    /// `mp3` re-encoded as `format`.
+    fn convert(mp3: Vec<u8>, format: str) -> Vec<u8> fails { EngineError };
+}
+
+/// Edge TTS through the venv's `edge-tts`. The venv is looked up on each call, so commands
+/// that fail validation never need it.
+pub layer Speech.Edge: Speech needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    fn catalog(timeout_secs: u64) -> Vec<Voice> fails { EngineError } {
+        list_catalog(find_engine()?, timeout_secs)?
+    }
+    fn synthesize(jobs: Vec<Job>, rate: str, width: u64, timeout_secs: u64) -> Vec<Vec<u8>> fails { EngineError, JobFailure } {
+        let e = find_engine()?
+        let dir = make_temp_dir()?
+        defer drop_dir(dir)
+        edge_synthesize(e, jobs, rate, width, timeout_secs, dir)?
+    }
+    fn stream(jobs: Vec<Job>, rate: str, timeout_secs: u64) fails { EngineError, JobFailure } {
+        let e = find_engine()?
+        let dir = make_temp_dir()?
+        defer drop_dir(dir)
+        edge_stream(e, jobs, rate, timeout_secs, dir)?
+    }
+}
+
+/// Conversion through `ffmpeg` on PATH.
+pub layer Transcoder.Ffmpeg: Transcoder needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    fn available() -> bool { have_ffmpeg() }
+    fn convert(mp3: Vec<u8>, format: str) -> Vec<u8> fails { EngineError } {
+        let dir = make_temp_dir()?
+        defer drop_dir(dir)
+        ffmpeg_convert(mp3, format, dir)?
+    }
+}
+
+/// Paths of the venv programs `Speech.Edge` runs.
+pub struct Engine { edge_tts: str, python: str }
+
 /// The venv: `$GOVORUN_VENV`, else `.venv` beside the running `tts` binary.
-pub fn find_engine() -> Engine needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { EngineError } {
+fn find_engine() -> Engine needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { EngineError } {
     let venv = if std.sys.Env.var("GOVORUN_VENV") is .Some(v) {
         v.clone()
     } else {
@@ -53,7 +111,7 @@ fn run_captured(cmd: std.sys.Command, what: str) -> std.sys.Output needs { std.s
 }
 
 /// The Edge voice catalog, via `edge_tts.list_voices()` in the venv's Python.
-pub fn list_catalog(e: Engine, timeout_secs: u64) -> Vec<Voice> needs { std.sys.Process } fails { EngineError } {
+fn list_catalog(e: Engine, timeout_secs: u64) -> Vec<Voice> needs { std.sys.Process } fails { EngineError } {
     let cmd = std.sys.command(e.python)
     cmd.args = ["-c", LIST_VOICES_PY]
     cmd.stdout = .Capture
@@ -71,25 +129,6 @@ pub fn list_catalog(e: Engine, timeout_secs: u64) -> Vec<Voice> needs { std.sys.
         fail EngineError { message: "edge-tts returned an empty voice list" }
     }
     voices
-}
-
-/// Explains a failed edge-tts call: an unknown voice gets its own message; anything else
-/// carries edge-tts's last stderr line.
-fn diagnose(e: Engine, voice: str, stderr: str, timed_out: bool, timeout_secs: u64) -> EngineError needs { std.sys.Process } {
-    if timed_out {
-        return EngineError { message: "edge-tts timed out after ${timeout_secs}s (voice '$voice'); raise --timeout-secs or try again" }
-    }
-    let detail = last_line(stderr)
-    if detail.contains("Invalid voice") {
-        return EngineError { message: "unsupported voice '$voice': not an Edge TTS voice name (run 'tts voices' to list them)" }
-    }
-    let known = try list_catalog(e, 30)
-    if known is .Ok(cat) {
-        if (cat.filter { v => v.name == voice }).is_empty() {
-            return EngineError { message: "unsupported voice '$voice': not in the Edge TTS voice list (run 'tts voices' to list them)" }
-        }
-    }
-    EngineError { message: "edge-tts failed (voice '$voice'): $detail" }
 }
 
 fn edge_command(e: Engine, text_path: str, voice: str, rate: str, media: Option<str>, timeout_secs: u64) -> std.sys.Command {
@@ -121,9 +160,9 @@ fn write_job_text(dir: str, i: u64, text: str) -> str needs { std.sys.Fs } fails
     path
 }
 
-/// Synthesizes every job (at most `width` edge-tts processes at once) and returns their MP3
-/// bytes concatenated in job order. Each chunk must be non-empty MP3 data.
-pub fn synthesize(e: Engine, jobs: Vec<Job>, rate: str, width: u64, timeout_secs: u64, dir: str) -> Vec<u8> needs { std.sys.Process, std.sys.Fs } fails { EngineError } {
+/// Runs every job (at most `width` edge-tts processes at once) and returns each job's MP3
+/// file contents, in job order. An empty or missing file comes back empty.
+fn edge_synthesize(e: Engine, jobs: Vec<Job>, rate: str, width: u64, timeout_secs: u64, dir: str) -> Vec<Vec<u8>> needs { std.sys.Process, std.sys.Fs } fails { EngineError, JobFailure } {
     let cmds: Vec<std.sys.Command> = []
     for i in 0..jobs.len() {
         let txt = write_job_text(dir, i, jobs[i].text)?
@@ -132,37 +171,32 @@ pub fn synthesize(e: Engine, jobs: Vec<Job>, rate: str, width: u64, timeout_secs
     let outs = std.sys.run_batch(cmds, width) catch {
         std.sys.IoError { kind, .. } => fail EngineError { message: "could not start edge-tts: ${std.text.show(kind)}" },
     }
-    let all = std.bytes.Bytes.new()
+    let clips: Vec<Vec<u8>> = []
     for i in 0..outs.len() {
         let o = outs[i].clone()
         if o.timed_out || !ok_exit(o.status) {
-            fail diagnose(e, jobs[i].voice, o.stderr, o.timed_out, timeout_secs)
+            fail JobFailure { index: i, detail: last_line(o.stderr), timed_out: o.timed_out }
         }
-        let path = job_file(dir, i, "mp3")
-        let data = std.sys.Fs.read(path) ?? []
-        if data.is_empty() || !looks_like_mp3(data) {
-            fail EngineError { message: "edge-tts returned no audio for chunk ${i + 1} of ${jobs.len()} (voice '${jobs[i].voice}')" }
-        }
-        all.push_bytes(data)
+        clips.push(std.sys.Fs.read(job_file(dir, i, "mp3")) ?? [])
     }
-    std.bytes.Bytes.into_vec(move all)
+    clips
 }
 
-/// `--stream` for MP3: runs the jobs in order with edge-tts writing straight to our stdout.
-pub fn stream(e: Engine, jobs: Vec<Job>, rate: str, timeout_secs: u64, dir: str) needs { std.sys.Process, std.sys.Fs } fails { EngineError } {
+/// Runs the jobs in order with edge-tts writing straight to our stdout.
+fn edge_stream(e: Engine, jobs: Vec<Job>, rate: str, timeout_secs: u64, dir: str) needs { std.sys.Process, std.sys.Fs } fails { EngineError, JobFailure } {
     for i in 0..jobs.len() {
         let txt = write_job_text(dir, i, jobs[i].text)?
         let cmd = edge_command(e, txt, jobs[i].voice, rate, .None, timeout_secs)
         cmd.stdout = .Inherit
         let o = run_captured(cmd, "edge-tts")?
         if o.timed_out || !ok_exit(o.status) {
-            fail diagnose(e, jobs[i].voice, o.stderr, o.timed_out, timeout_secs)
+            fail JobFailure { index: i, detail: last_line(o.stderr), timed_out: o.timed_out }
         }
     }
 }
 
 /// Whether `ffmpeg` runs.
-pub fn have_ffmpeg() -> bool needs { std.sys.Process } {
+fn have_ffmpeg() -> bool needs { std.sys.Process } {
     let cmd = std.sys.command("ffmpeg")
     cmd.args = ["-version"]
     cmd.stdout = .Null
@@ -175,7 +209,7 @@ pub fn have_ffmpeg() -> bool needs { std.sys.Process } {
 }
 
 /// Converts MP3 `mp3` to `format` with ffmpeg and returns the converted bytes.
-pub fn convert(mp3: Vec<u8>, format: str, dir: str) -> Vec<u8> needs { std.sys.Process, std.sys.Fs } fails { EngineError } {
+fn ffmpeg_convert(mp3: Vec<u8>, format: str, dir: str) -> Vec<u8> needs { std.sys.Process, std.sys.Fs } fails { EngineError } {
     let src = std.path.join(dir, "all.mp3")
     let dst = std.path.join(dir, "converted.$format")
     std.sys.Fs.write(src, mp3) catch {
@@ -197,7 +231,7 @@ pub fn convert(mp3: Vec<u8>, format: str, dir: str) -> Vec<u8> needs { std.sys.P
 }
 
 /// A fresh private temp directory for this run's chunks.
-pub fn make_temp_dir() -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { EngineError } {
+fn make_temp_dir() -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { EngineError } {
     let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
     let root = if base.is_empty() { "/tmp" } else { base }
     let dir = std.path.join(root, "tts-${std.sys.Process.pid()}")
@@ -206,4 +240,8 @@ pub fn make_temp_dir() -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs }
         std.sys.IoError { kind, .. } => fail EngineError { message: "could not create temp dir $dir: ${std.text.show(kind)}" },
     }
     dir
+}
+
+fn drop_dir(dir: str) needs { std.sys.Fs } {
+    let _ = std.sys.Fs.remove_tree(dir) ?? ()
 }

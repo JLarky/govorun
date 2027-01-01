@@ -160,11 +160,11 @@ pub fn speed_problem(speed: u64) -> Option<str> {
 }
 
 /// The message for an unusable `--format`, or `.None`. Non-MP3 formats need ffmpeg.
-fn format_problem(format: str) -> Option<str> needs { std.sys.Process } {
+fn format_problem(format: str) -> Option<str> needs { Transcoder } {
     if !is_supported_format(format) {
         return .Some("unsupported --format '$format' (supported: ${std.text.join(supported_formats(), ", ")})")
     }
-    if format != "mp3" && !have_ffmpeg() {
+    if format != "mp3" && !Transcoder.available() {
         return .Some("--format $format needs ffmpeg, which was not found on PATH (use --format mp3 or install ffmpeg)")
     }
     .None
@@ -177,9 +177,9 @@ fn unsupported_language(language: str) -> str {
 /// What a run should do with the finished audio.
 pub enum Sink { File(str), Stream, Buffered }
 
-/// Synthesizes `jobs` and delivers them to `sink` in `format`. Temp files live in a private
-/// directory that is removed afterwards; nothing is written to the output path on failure.
-fn deliver(jobs: Vec<Job>, rate: str, width: u64, timeout_secs: u64, format: str, sink: Sink) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+/// Synthesizes `jobs` and delivers them to `sink` in `format`. Nothing is written to the
+/// output path unless every chunk came back as MP3.
+fn deliver(jobs: Vec<Job>, rate: str, width: u64, timeout_secs: u64, format: str, sink: Sink) -> u8 needs { Speech, Transcoder, std.sys.Fs, std.sys.Stdio } {
     let done = try produce(jobs, rate, width, timeout_secs, format, sink)
     match done {
         .Ok(code) => code,
@@ -187,23 +187,22 @@ fn deliver(jobs: Vec<Job>, rate: str, width: u64, timeout_secs: u64, format: str
     }
 }
 
-fn produce(jobs: Vec<Job>, rate: str, width: u64, timeout_secs: u64, format: str, sink: Sink) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { EngineError } {
-    let engine = find_engine()?
-    let dir = make_temp_dir()?
-    let r = try produce_in(engine, jobs, rate, width, timeout_secs, format, sink, dir)
-    let _ = std.sys.Fs.remove_tree(dir) ?? ()
-    r?
-}
-
-fn produce_in(engine: Engine, jobs: Vec<Job>, rate: str, width: u64, timeout_secs: u64, format: str, sink: Sink, dir: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { EngineError } {
+fn produce(jobs: Vec<Job>, rate: str, width: u64, timeout_secs: u64, format: str, sink: Sink) -> u8 needs { Speech, Transcoder, std.sys.Fs, std.sys.Stdio } fails { EngineError } {
     if sink is .Stream {
         if format == "mp3" {
-            stream(engine, jobs, rate, timeout_secs, dir)?
+            Speech.stream(jobs, rate, timeout_secs) catch {
+                JobFailure { index, detail, timed_out } => fail explain_failure(jobs[index].voice, detail, timed_out, timeout_secs),
+                _ => ?,
+            }
             return 0
         }
     }
-    let mp3 = synthesize(engine, jobs, rate, width, timeout_secs, dir)?
-    let audio = if format == "mp3" { mp3 } else { convert(mp3, format, dir)? }
+    let clips = Speech.synthesize(jobs, rate, width, timeout_secs) catch {
+        JobFailure { index, detail, timed_out } => fail explain_failure(jobs[index].voice, detail, timed_out, timeout_secs),
+        _ => ?,
+    }
+    let mp3 = join_clips(jobs, clips)?
+    let audio = if format == "mp3" { mp3 } else { Transcoder.convert(mp3, format)? }
     match sink {
         .File(path) => {
             std.sys.Fs.write_atomic(path, audio) catch {
@@ -219,8 +218,41 @@ fn produce_in(engine: Engine, jobs: Vec<Job>, rate: str, width: u64, timeout_sec
     0
 }
 
+/// Concatenates the clips in job order; each must be non-empty MP3 data.
+pub fn join_clips(jobs: Vec<Job>, clips: Vec<Vec<u8>>) -> Vec<u8> fails { EngineError } {
+    if clips.len() != jobs.len() {
+        fail EngineError { message: "the speech engine returned ${clips.len()} clips for ${jobs.len()} chunks" }
+    }
+    let all = std.bytes.Bytes.new()
+    for i in 0..clips.len() {
+        if clips[i].is_empty() || !looks_like_mp3(clips[i]) {
+            fail EngineError { message: "edge-tts returned no audio for chunk ${i + 1} of ${jobs.len()} (voice '${jobs[i].voice}')" }
+        }
+        all.push_bytes(clips[i])
+    }
+    std.bytes.Bytes.into_vec(move all)
+}
+
+/// Explains a failed synthesis call: a timeout, a malformed voice name, a voice missing from
+/// the catalog, or else the engine's last stderr line.
+pub fn explain_failure(voice: str, detail: str, timed_out: bool, timeout_secs: u64) -> EngineError needs { Speech } {
+    if timed_out {
+        return EngineError { message: "edge-tts timed out after ${timeout_secs}s (voice '$voice'); raise --timeout-secs or try again" }
+    }
+    if detail.contains("Invalid voice") {
+        return EngineError { message: "unsupported voice '$voice': not an Edge TTS voice name (run 'tts voices' to list them)" }
+    }
+    let known = try Speech.catalog(30)
+    if known is .Ok(cat) {
+        if (cat.filter { v => v.name == voice }).is_empty() {
+            return EngineError { message: "unsupported voice '$voice': not in the Edge TTS voice list (run 'tts voices' to list them)" }
+        }
+    }
+    EngineError { message: "edge-tts failed (voice '$voice'): $detail" }
+}
+
 /// `speak`: one voice, or a two-voice dialogue when `--voice2`/`--voice-prefix2` are set.
-pub fn speak(a: SpeakArgs) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+pub fn speak(a: SpeakArgs) -> u8 needs { Speech, Transcoder, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     if speed_problem(a.speed) is .Some(m) { return fail_msg(m) }
     let text = if a.text_stdin {
         std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
@@ -260,7 +292,7 @@ pub fn speak(a: SpeakArgs) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.F
 
 /// `synthesize-script`: `Name: text` lines, chunked by `--chunk-size`, run `--concurrency`
 /// at a time, concatenated in order into `--output`.
-pub fn synthesize_script(a: ScriptArgs) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+pub fn synthesize_script(a: ScriptArgs) -> u8 needs { Speech, Transcoder, std.sys.Fs, std.sys.Stdio } {
     if a.speaker.is_empty() {
         std.sys.Stdio.eprintln("error: the following required arguments were not provided:\n  --speaker <Name=voice_id>\n\nUsage: $PROG synthesize-script [OPTIONS] --script <SCRIPT> --speaker <Name=voice_id> --output <OUTPUT>\n\nFor more information, try '--help'.")
         return 2
@@ -294,13 +326,9 @@ pub fn synthesize_script(a: ScriptArgs) -> u8 needs { std.sys.Env, std.sys.Proce
     deliver(jobs, rate_for(a.speed), width, a.timeout_secs, a.format, Sink.File(a.output.clone()))
 }
 
-fn live_catalog() -> Vec<Voice> needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { EngineError } {
-    list_catalog(find_engine()?, 60)?
-}
-
 /// `voices`: the live Edge catalog, filtered.
-pub fn voices(a: VoicesArgs) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let listed = try live_catalog()
+pub fn voices(a: VoicesArgs) -> u8 needs { Speech, std.sys.Stdio } fails { std.sys.IoError } {
+    let listed = try Speech.catalog(60)
     match listed {
         .Ok(cat) => {
             std.sys.Stdio.write_out(voices_text(cat, a))?
@@ -310,9 +338,14 @@ pub fn voices(a: VoicesArgs) -> u8 needs { std.sys.Env, std.sys.Process, std.sys
     }
 }
 
-/// Parses argv as `tts` (name fixed by the `Tts` header, not the executable's file name).
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
-    let args = std.os.args()
+/// The live program: `Speech.Edge` and `Transcoder.Ffmpeg` (the services' default layers).
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, Speech, Transcoder } fails { std.sys.IoError, std.Malformed } {
+    run(std.os.args())?
+}
+
+/// Runs `tts` with `args` (argv without the program name). The name in help and errors is
+/// fixed by the `Tts` header, not the executable's file name.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, Speech, Transcoder } fails { std.sys.IoError, std.Malformed } {
     if args.len() > 0 {
         let first = args[0].clone()
         if !first.starts_with("-") && !is_subcommand(first) {

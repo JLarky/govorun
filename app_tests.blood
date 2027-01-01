@@ -1,0 +1,282 @@
+namespace govorun
+
+// Whole-command tests: `run(args)` with in-memory layers in place of Edge TTS, ffmpeg, the file
+// system and stdio. No network, no subprocesses, no real files.
+//
+// `Speech.Fake` returns a readable stand-in for MP3 data, "ID3|<voice>|<rate>|<text>\n" per job,
+// so a test can see which voice, rate and text reached the engine, and in what order. Its
+// failures mimic edge-tts: the voice "garbage" is malformed, voices missing from its catalog get
+// no audio, and markers in the text force the other failures:
+//   [timeout]  the call times out
+//   [silent]   the call succeeds with an empty file
+//   [junk]     the call succeeds with data that is not MP3
+//   [boom]     the call fails with stderr "boom"
+
+fn fake_catalog() -> Vec<Voice> {
+    parse_catalog("en-GB-OliverNeural\tMale\ten-GB\tEnglish (United Kingdom)\tFriendly, Positive\nen-US-EmmaMultilingualNeural\tFemale\ten-US\tEnglish (United States)\tCheerful, Clear, Conversational\nru-RU-SvetlanaNeural\tFemale\tru-RU\tRussian (Russia)\tFriendly, Positive\n")
+}
+
+fn fake_clip(i: u64, job: Job, rate: str) -> Vec<u8> fails { JobFailure } {
+    if job.voice == "garbage" {
+        fail JobFailure { index: i, detail: "ValueError: Invalid voice 'garbage'.", timed_out: false }
+    }
+    if (fake_catalog().filter { v => v.name == job.voice }).is_empty() {
+        fail JobFailure { index: i, detail: "edge_tts.exceptions.NoAudioReceived: No audio was received.", timed_out: false }
+    }
+    if job.text.contains("[timeout]") { fail JobFailure { index: i, detail: "", timed_out: true } }
+    if job.text.contains("[boom]") { fail JobFailure { index: i, detail: "boom", timed_out: false } }
+    if job.text.contains("[silent]") { return [] }
+    if job.text.contains("[junk]") { return std.bytes.of_str("junk") }
+    std.bytes.of_str("ID3|${job.voice}|$rate|${job.text}\n")
+}
+
+layer Speech.Fake: Speech needs { std.sys.Stdio } {
+    fn catalog(timeout_secs: u64) -> Vec<Voice> fails { EngineError } { fake_catalog() }
+    fn synthesize(jobs: Vec<Job>, rate: str, width: u64, timeout_secs: u64) -> Vec<Vec<u8>> fails { EngineError, JobFailure } {
+        let clips: Vec<Vec<u8>> = []
+        for i in 0..jobs.len() { clips.push(fake_clip(i, jobs[i], rate)?) }
+        clips
+    }
+    fn stream(jobs: Vec<Job>, rate: str, timeout_secs: u64) fails { EngineError, JobFailure } {
+        for i in 0..jobs.len() {
+            let clip = fake_clip(i, jobs[i], rate)?
+            std.sys.Stdio.write_out(clip) catch {
+                std.sys.IoError { .. } => fail EngineError { message: "stdout closed" },
+            }
+        }
+    }
+}
+
+/// Edge TTS unreachable: every call fails before any audio.
+layer Speech.Down: Speech {
+    fn catalog(timeout_secs: u64) -> Vec<Voice> fails { EngineError } { fail EngineError { message: "could not list Edge voices: network is down" } }
+    fn synthesize(jobs: Vec<Job>, rate: str, width: u64, timeout_secs: u64) -> Vec<Vec<u8>> fails { EngineError, JobFailure } {
+        fail JobFailure { index: 0, detail: "aiohttp.client_exceptions.ClientConnectorError: network is down", timed_out: false }
+    }
+    fn stream(jobs: Vec<Job>, rate: str, timeout_secs: u64) fails { EngineError, JobFailure } {
+        fail JobFailure { index: 0, detail: "aiohttp.client_exceptions.ClientConnectorError: network is down", timed_out: false }
+    }
+}
+
+/// ffmpeg stand-in: "<FORMAT>:" followed by the MP3 bytes.
+layer Transcoder.Fake: Transcoder {
+    fn available() -> bool { true }
+    fn convert(mp3: Vec<u8>, format: str) -> Vec<u8> fails { EngineError } {
+        let out = std.bytes.Bytes.new()
+        out.push_str("${format.upper()}:")
+        out.push_bytes(mp3)
+        std.bytes.Bytes.into_vec(move out)
+    }
+}
+
+/// No ffmpeg on PATH.
+layer Transcoder.Missing: Transcoder {
+    fn available() -> bool { false }
+    fn convert(mp3: Vec<u8>, format: str) -> Vec<u8> fails { EngineError } { fail EngineError { message: "ffmpeg missing" } }
+}
+
+fn clip(voice: str, rate: str, text: str) -> str { "ID3|$voice|$rate|$text\n" }
+
+const EMMA: str = "en-US-EmmaMultilingualNeural"
+const OLIVER: str = "en-GB-OliverNeural"
+
+fn out_text() -> str needs { std.sys.Stdio.CaptureControl } {
+    std.sys.Stdio.Capture.stdout_text() ?? "<not utf-8>"
+}
+
+fn err_text() -> str needs { std.sys.Stdio.CaptureControl } {
+    std.sys.Stdio.Capture.stderr_text() ?? "<not utf-8>"
+}
+
+fn file_text(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) ?? "<missing>"
+}
+
+fn has_file(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+// ---- speak: where the audio goes ----
+
+test "speak writes the engine's MP3 to --output and nothing to stdout" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Speech.Fake, Transcoder.Fake } {
+        std.sys.Fs.write("/en.mp3", std.bytes.of_str("stale"))?
+        assert run(["speak", "--text", "Hello from govorun.", "--output", "/en.mp3"])? == 0
+        assert file_text("/en.mp3") == clip(EMMA, "+0%", "Hello from govorun.")
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+        assert err_text() == ""
+    }
+}
+
+test "top-level speak uses the default output path" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Speech.Fake, Transcoder.Fake } {
+        assert run(["--text", "Default path."])? == 0
+        assert file_text(default_output("mp3")) == clip(EMMA, "+0%", "Default path.")
+    }
+}
+
+test "--text-stdin reads the text from stdin" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Speech.Fake, Transcoder.Fake } {
+        std.sys.Stdio.Capture.feed_text("  Reading from standard input.\n")
+        assert run(["speak", "--text-stdin", "--output", "/in.mp3"])? == 0
+        assert file_text("/in.mp3") == clip(EMMA, "+0%", "Reading from standard input.")
+    }
+}
+
+test "--stream writes MP3 to stdout only" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Speech.Fake, Transcoder.Fake } {
+        assert run(["speak", "--text", "Streaming.", "--stream"])? == 0
+        assert out_text() == clip(EMMA, "+0%", "Streaming.")
+        assert err_text() == ""
+        assert !has_file(default_output("mp3"))
+    }
+}
+
+test "--buffered-stdout writes MP3 to stdout only, and wins over --stream" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Speech.Fake, Transcoder.Fake } {
+        assert run(["speak", "--text", "Buffered.", "--buffered-stdout", "--stream", "--output", "/x.mp3"])? == 0
+        assert out_text() == clip(EMMA, "+0%", "Buffered.")
+        assert !has_file("/x.mp3")
+    }
+}
+
+test "other formats go through the transcoder, also for --stream" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Speech.Fake, Transcoder.Fake } {
+        assert run(["speak", "--text", "Wave file.", "--format", "wav"])? == 0
+        assert file_text("tts-output.wav") == "WAV:${clip(EMMA, "+0%", "Wave file.")}"
+        assert run(["speak", "--text", "Ogg.", "--format", "ogg", "--stream"])? == 0
+        assert out_text() == "OGG:${clip(EMMA, "+0%", "Ogg.")}"
+    }
+}
+
+test "other formats without ffmpeg fail before synthesis" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Speech.Down, Transcoder.Missing } {
+        assert run(["speak", "--text", "hi", "--format", "wav", "--output", "/x.wav"])? == 1
+        assert err_text().starts_with("Error: --format wav needs ffmpeg")
+        assert !has_file("/x.wav")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run(["speak", "--text", "hi", "--output", "/x.mp3"])? == 1
+        assert !err_text().contains("ffmpeg")
+    }
+}
+
+// ---- speak: what reaches the engine ----
+
+test "voice, language and speed reach the engine" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Speech.Fake, Transcoder.Fake } {
+        assert run(["speak", "--text", "Привет!", "--language", "ru", "--stream"])? == 0
+        assert out_text() == clip("ru-RU-SvetlanaNeural", "+0%", "Привет!")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["speak", "--text", "Hi.", "--voice", OLIVER, "--speed", "150", "--stream"])? == 0
+        assert out_text() == clip(OLIVER, "+50%", "Hi.")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["speak", "--text", "Hi.", "--speed", "50", "--stream"])? == 0
+        assert out_text() == clip(EMMA, "-50%", "Hi.")
+    }
+}
+
+test "two-voice speak sends each turn to its voice, in order" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Speech.Fake, Transcoder.Fake } {
+        std.sys.Stdio.Capture.feed_text("Speaker 1: Hello, how are you?\nSpeaker 2: I am fine.\nThank you.\nSpeaker 1: Good.\n")
+        assert run(["speak", "--text-stdin", "--voice2", OLIVER, "--voice-prefix", "Speaker 1: ", "--voice-prefix2", "Speaker 2: ", "--output", "/d.mp3"])? == 0
+        assert file_text("/d.mp3") == "${clip(EMMA, "+0%", "Hello, how are you?")}${clip(OLIVER, "+0%", "I am fine.\nThank you.")}${clip(EMMA, "+0%", "Good.")}"
+    }
+}
+
+// ---- speak: engine failures ----
+
+test "a voice missing from the catalog fails, and the output file is untouched" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Speech.Fake, Transcoder.Fake } {
+        std.sys.Fs.write("/keep.mp3", std.bytes.of_str("old"))?
+        assert run(["speak", "--text", "hi", "--voice", "en-US-NopeNeural", "--output", "/keep.mp3"])? == 1
+        assert err_text() == "Error: unsupported voice 'en-US-NopeNeural': not in the Edge TTS voice list (run 'tts voices' to list them)\n"
+        assert file_text("/keep.mp3") == "old"
+        assert run(["speak", "--text", "hi", "--voice", "en-US-NopeNeural", "--output", "/new.mp3"])? == 1
+        assert !has_file("/new.mp3")
+    }
+}
+
+test "a malformed voice fails with nothing on stdout" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Speech.Fake, Transcoder.Fake } {
+        assert run(["speak", "--text", "hi", "--voice", "garbage", "--stream"])? == 1
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+        assert err_text() == "Error: unsupported voice 'garbage': not an Edge TTS voice name (run 'tts voices' to list them)\n"
+    }
+}
+
+test "timeouts, empty audio, non-MP3 audio and other engine errors are reported" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Speech.Fake, Transcoder.Fake } {
+        assert run(["speak", "--text", "[timeout]", "--timeout-secs", "7", "--output", "/t.mp3"])? == 1
+        assert err_text().contains("edge-tts timed out after 7s (voice '$EMMA')")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run(["speak", "--text", "[silent]", "--output", "/t.mp3"])? == 1
+        assert err_text().contains("edge-tts returned no audio for chunk 1 of 1")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run(["speak", "--text", "[junk]", "--buffered-stdout"])? == 1
+        assert err_text().contains("edge-tts returned no audio for chunk 1 of 1")
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run(["speak", "--text", "[boom]", "--output", "/t.mp3"])? == 1
+        assert err_text() == "Error: edge-tts failed (voice '$EMMA'): boom\n"
+        assert !has_file("/t.mp3")
+    }
+}
+
+test "an unreachable engine fails with its own message" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Speech.Down, Transcoder.Fake } {
+        assert run(["speak", "--text", "hi", "--output", "/x.mp3"])? == 1
+        assert err_text() == "Error: edge-tts failed (voice '$EMMA'): aiohttp.client_exceptions.ClientConnectorError: network is down\n"
+        assert !has_file("/x.mp3")
+    }
+}
+
+// ---- synthesize-script ----
+
+test "a two-speaker script is chunked, mapped and joined in order" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Speech.Fake, Transcoder.Fake } {
+        std.sys.Fs.write("/s.txt", std.bytes.of_str("# demo\nAnn: Hello Bob. This is a longer line, so it gets chunked.\n\nBob: Hi Ann!\n"))?
+        assert run(["synthesize-script", "--script", "/s.txt", "--speaker", "Ann=default", "--speaker", "Bob=$OLIVER", "--output", "/s.mp3", "--chunk-size", "45", "--concurrency", "2", "--speed", "120"])? == 0
+        assert file_text("/s.mp3") == "${clip(EMMA, "+20%", "Hello Bob.")}${clip(EMMA, "+20%", "This is a longer line, so it gets chunked.")}${clip(OLIVER, "+20%", "Hi Ann!")}"
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+    }
+}
+
+test "a failing script chunk names its place and writes nothing" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Speech.Fake, Transcoder.Fake } {
+        std.sys.Fs.write("/s.txt", std.bytes.of_str("Ann: One.\nBob: Two [silent].\nAnn: Three.\n"))?
+        assert run(["synthesize-script", "--script", "/s.txt", "--speaker", "Ann=default", "--speaker", "Bob=$OLIVER", "--output", "/s.mp3"])? == 1
+        assert err_text() == "Error: edge-tts returned no audio for chunk 2 of 3 (voice '$OLIVER')\n"
+        assert !has_file("/s.mp3")
+    }
+}
+
+test "script speakers resolve with --language and converts other formats" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Speech.Fake, Transcoder.Fake } {
+        std.sys.Fs.write("/ru.txt", std.bytes.of_str("Аня: Привет.\n"))?
+        assert run(["synthesize-script", "--script", "/ru.txt", "--speaker", "Аня=default", "--language", "ru", "--format", "flac", "--output", "/ru.flac"])? == 0
+        assert file_text("/ru.flac") == "FLAC:${clip("ru-RU-SvetlanaNeural", "+0%", "Привет.")}"
+    }
+}
+
+// ---- voices ----
+
+test "voices lists the engine's catalog, filtered" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, Speech.Fake, Transcoder.Fake } {
+        assert run(["voices"])? == 0
+        assert out_text().lines().len() == 3
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["voices", "--search", "emma"])? == 0
+        assert out_text() == "$EMMA\tF\ten-US\tEnglish (United States)\tCheerful, Clear, Conversational\tnew\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["voices", "--accent", "GB", "--gender", "M"])? == 0
+        assert out_text().starts_with("$OLIVER\t")
+    }
+}
+
+test "voices reports an unreachable engine" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, Speech.Down, Transcoder.Fake } {
+        assert run(["voices"])? == 1
+        assert err_text() == "Error: could not list Edge voices: network is down\n"
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+    }
+}

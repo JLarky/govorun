@@ -1,0 +1,22 @@
+#!/bin/sh
+# Offline stand-in for the venv's python, as Speech.Edge uses it: `python -c <voice listing>`.
+# Prints the recorded catalog, tests/fixtures/edge-voices.tsv.
+#
+# tests/record.sh re-records it: with FAKE_RECORD_TO=<file> (and REAL_VENV=<venv>) this runs the
+# real venv's python with the exact code the binary sends and saves the output to <file>.
+set -u
+here=$(cd "$(dirname "$0")/../.." && pwd)
+fixture=$here/fixtures/edge-voices.tsv
+if [ "$#" -ne 2 ] || [ "$1" != -c ]; then
+  echo "fake python: only 'python -c CODE' is supported (got: $*)" >&2; exit 2
+fi
+case $2 in
+  *edge_tts.list_voices*) ;;
+  *) echo "fake python: unexpected code, not the edge-tts voice listing" >&2; exit 2 ;;
+esac
+if [ -n "${FAKE_RECORD_TO:-}" ]; then
+  "${REAL_VENV:-$here/../.venv}/bin/python" -c "$2" > "$FAKE_RECORD_TO" || exit 1
+  fixture=$FAKE_RECORD_TO
+fi
+[ -n "${FAKE_EDGE_LOG:-}" ] && printf 'catalog\n' >> "$FAKE_EDGE_LOG"
+cat "$fixture"

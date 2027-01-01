@@ -18,6 +18,11 @@ edge-tts. No API keys are needed.
   writing MP3s to a private temp directory. It reads the results back, checks them and
   concatenates them. govorun itself opens no network connections; edge-tts does. The Edge
   protocol is not reimplemented in Blood.
+- **Boundaries:** the outside world sits behind two Blood services in `engine.blood`:
+  `Speech` (voice catalog, synthesis, streaming) and `Transcoder` (MP3 to other formats). Their
+  default layers, `Speech.Edge` and `Transcoder.Ffmpeg`, run edge-tts and ffmpeg. Everything
+  else (validation, voice choice, chunk checks, error messages, where the audio goes) calls only
+  those services plus the file system and stdio, so tests swap in in-memory layers.
 - **Caveat:** Edge TTS is an unofficial use of a free Microsoft online service. It can
   rate-limit, change or break without notice, and it needs internet access. It is meant for
   personal use.
@@ -45,7 +50,9 @@ blood --version
 ## Setup (engine)
 
 Requirements: Python 3.9+ with `venv` (Debian/Ubuntu: `sudo apt install python3-venv`).
-Install `ffmpeg` too if you want formats other than MP3; the tests also use its `ffprobe`.
+Install `ffmpeg` too if you want formats other than MP3. The tests need ffmpeg (the fake
+edge-tts makes its audio with it, and the checks use `ffprobe`) but not the venv, unless you run
+them with `TTS_LIVE=1`.
 
 ```sh
 scripts/setup.sh          # creates ./.venv and installs requirements.txt
@@ -62,10 +69,57 @@ so run it from the checkout or symlink it. To use a venv somewhere else, pass th
 export PATH="$HOME/.blood/bin:$PATH" BLOOD_CC=clang-20
 blood check               # type-check
 blood lint                # lint
-blood test                # Blood unit tests (main_tests.blood), offline
+blood test                # unit and whole-command tests, offline, well under a second
 blood build -o tts        # -> ./tts
-tests/cli.sh ./tts        # end-to-end tests: offline checks, then real Edge TTS calls
-TTS_SKIP_NETWORK=1 tests/cli.sh ./tts   # offline checks only
+tests/cli.sh ./tts        # end-to-end tests with a fake edge-tts, offline, ~3 s
+TTS_LIVE=1 tests/cli.sh ./tts   # also run the engine checks against real Edge TTS, ~17 s
+```
+
+No test talks to the network unless you set `TTS_LIVE=1`; both suites pass inside a network
+namespace with no interfaces.
+
+How the tests are split:
+
+- **`main_tests.blood`**: parsing, help and errors, plus the pure helpers (rate, voices,
+  chunking, dialogue, script parsing, catalog filters).
+- **`app_tests.blood`**: whole commands through `run(args)`, under
+  `provide { std.sys.MemFs, std.sys.Stdio.Capture, Speech.Fake, Transcoder.Fake }`. They cover
+  output routing (file, `--stream`, `--buffered-stdout`), stdin, voice/language/speed reaching
+  the engine, dialogue and script order, conversion, and every engine failure message (unknown
+  or malformed voice, timeout, empty or non-MP3 audio, engine unreachable, no ffmpeg), including
+  that a failed run leaves the output file untouched. `Speech.Down` and `Transcoder.Missing`
+  stand in for a dead network and a missing ffmpeg.
+- **`tests/cli.sh`**: the real binary with its real layers. The first part checks exit codes
+  and messages. The engine part runs `Speech.Edge` and `Transcoder.Ffmpeg` against
+  `tests/fake-venv` (set through `GOVORUN_VENV`), an offline edge-tts that replays recorded
+  behaviour and makes real MP3s with ffmpeg. The checks cover valid MP3 files, Russian, speed,
+  streaming, WAV, bad voices, the catalog, a concurrent script, the exact edge-tts arguments and
+  a hung edge-tts hitting `--timeout-secs`. `TTS_LIVE=1` repeats the engine checks against the
+  real venv and Edge TTS.
+
+### Recorded fixtures
+
+`tests/record.sh` calls the real edge-tts and Edge TTS once and writes what the fake replays:
+
+- `tests/fixtures/edge-voices.tsv`: the voice catalog, listed by the binary's own code.
+- `tests/fixtures/edge-tts.env`: the edge-tts version; its voice-name pattern (read from the
+  installed edge-tts source); exit codes and last error line for an unknown and a malformed
+  voice, and whether an unknown voice leaves a file behind; and the audio's sample rate,
+  channels, bit rate, ID3 use and seconds per word.
+
+It also checks the assumptions the fake cannot record: a good call prints nothing, `--rate=+50%`
+makes audio about 1.5 times shorter, and streaming gives clean MP3 on stdout. If any recording
+fails it writes nothing. Only the last stderr line of each failure is kept, so no local paths
+from Python tracebacks end up in the files.
+
+Rerun it when edge-tts or the service changes: after bumping edge-tts in `requirements.txt`
+(`tests/cli.sh` fails until you do), or when `TTS_LIVE=1 tests/cli.sh` fails but the default run
+passes. Then rerun the tests and review the diff:
+
+```sh
+tests/record.sh ./tts     # ~10 s, needs network and the real venv
+tests/cli.sh ./tts
+git diff tests/fixtures
 ```
 
 Use `-o tts` every time. A plain `blood build` names the binary after the package

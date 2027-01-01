@@ -1,11 +1,15 @@
 #!/bin/sh
-# End-to-end tests for the built tts binary (exit codes, messages, real audio).
+# End-to-end tests for the built tts binary (exit codes, messages, real audio files).
 # Usage: tests/cli.sh [path/to/tts]   (default: ./tts, built by `blood build -o tts`)
 #
-# The "network" section calls Microsoft Edge TTS through edge-tts and needs internet access,
-# the project venv (scripts/setup.sh) and ffprobe. Set TTS_SKIP_NETWORK=1 to run only the
-# offline checks. Edge TTS is a free online service: a network check can fail on a bad
-# connection or rate limiting; rerun before treating such a failure as a regression.
+# Needs ffmpeg/ffprobe, and no network: the engine checks run against tests/fake-venv, an
+# offline stand-in for edge-tts that replays what tests/record.sh recorded from the real one
+# (tests/fixtures/) and makes real MP3s with ffmpeg.
+#
+# TTS_LIVE=1 also runs the same engine checks against the real venv (scripts/setup.sh) and
+# Microsoft Edge TTS. That needs internet access and takes ~15 s; Edge TTS is a free online
+# service, so a live failure can be a bad connection or rate limiting: rerun before treating it
+# as a regression.
 set -u
 BIN=$(cd "$(dirname "${1:-./tts}")" && pwd)/$(basename "${1:-./tts}")
 [ -x "$BIN" ] || { echo "binary not found: $BIN (run 'blood build -o tts' first)" >&2; exit 2; }
@@ -99,38 +103,31 @@ no_file "failed script writes no file" o.mp3
 no_file "no stray files" x.mp3
 [ -z "$(ls -A "${TMPDIR:-/tmp}" 2>/dev/null | grep '^tts-[0-9]')" ] && ok "no leftover temp dirs" || bad "no leftover temp dirs"
 
-# ---------------------------------------------------------------- network
-if [ "${TTS_SKIP_NETWORK:-}" = 1 ]; then
-  echo "skipping network checks (TTS_SKIP_NETWORK=1)"
-else
-  command -v ffprobe >/dev/null 2>&1 || { echo "ffprobe not found: install ffmpeg or set TTS_SKIP_NETWORK=1" >&2; exit 2; }
-  dur() { ffprobe -v error -show_entries format=duration -of csv=p=0 "$1" 2>/dev/null; }
-  fmt() { ffprobe -v error -show_entries format=format_name -of csv=p=0 "$1" 2>/dev/null; }
-  # valid_mp3 NAME FILE: non-empty, ffprobe reads it as mp3, duration > 0
-  valid_mp3() {
-    d=$(dur "$2")
-    if [ -s "$2" ] && [ "$(fmt "$2")" = mp3 ] && awk -v d="${d:-0}" 'BEGIN { exit !(d > 0) }'; then
-      ok "$1 (${d}s)"
-    else
-      bad "$1 (size $(wc -c < "$2" 2>/dev/null), format '$(fmt "$2")', duration '$d')"; cat err.txt
-    fi
-  }
-  longer() { awk -v a="$(dur "$2")" -v b="$(dur "$3")" 'BEGIN { exit !(a > b) }' && ok "$1 ($(dur "$2")s > $(dur "$3")s)" || bad "$1 ($(dur "$2")s vs $(dur "$3")s)"; }
-  T="The quick brown fox jumps over the lazy dog near the quiet river bank."
+# ---------------------------------------------------------------- engine
+command -v ffprobe >/dev/null 2>&1 || { echo "ffprobe not found: install ffmpeg" >&2; exit 2; }
+dur() { ffprobe -v error -show_entries format=duration -of csv=p=0 "$1" 2>/dev/null; }
+fmt() { ffprobe -v error -show_entries format=format_name -of csv=p=0 "$1" 2>/dev/null; }
+# valid_mp3 NAME FILE: non-empty, ffprobe reads it as mp3, duration > 0
+valid_mp3() {
+  d=$(dur "$2")
+  if [ -s "$2" ] && [ "$(fmt "$2")" = mp3 ] && awk -v d="${d:-0}" 'BEGIN { exit !(d > 0) }'; then
+    ok "$1 (${d}s)"
+  else
+    bad "$1 (size $(wc -c < "$2" 2>/dev/null), format '$(fmt "$2")', duration '$d')"; cat err.txt
+  fi
+}
+longer() { awk -v a="$(dur "$2")" -v b="$(dur "$3")" 'BEGIN { exit !(a > b) }' && ok "$1 ($(dur "$2")s > $(dur "$3")s)" || bad "$1 ($(dur "$2")s vs $(dur "$3")s)"; }
 
-  echo "stale" > en.mp3
+# engine_checks: the same checks for the fake and the live engine (GOVORUN_VENV picks it).
+engine_checks() {
+  rm -f ./*.mp3 ./*.wav
+  T="The quick brown fox jumps over the lazy dog near the quiet river bank."
+  # Speech.Edge and Transcoder.Ffmpeg against an edge-tts CLI and ffmpeg: arguments, temp files,
+  # exit codes, stderr, concurrency. Output routing, voice choice, failure messages, dialogue
+  # and script assembly are tested in-process in app_tests.blood.
+
   expect "speak --output exits 0" 0 -- speak --text "Hello from govorun." --output en.mp3
   valid_mp3 "speak writes a valid MP3" en.mp3
-  out_empty "speak --output prints nothing on stdout"
-  expect "top-level speak exits 0" 0 -- --text "Top level." --output top.mp3
-  valid_mp3 "top-level speak writes a valid MP3" top.mp3
-  expect "speak default output exits 0" 0 -- speak --text "Default path."
-  valid_mp3 "default output is ./tts-output.mp3" tts-output.mp3
-
-  echo "Reading from standard input." | "$BIN" speak --text-stdin --output stdin.mp3 >out.bin 2>err.txt
-  [ $? -eq 0 ] && ok "--text-stdin exits 0" || { bad "--text-stdin exits 0"; cat err.txt; }
-  valid_mp3 "--text-stdin writes a valid MP3" stdin.mp3
-
   expect "russian exits 0" 0 -- speak --text "Привет! Это говорун, он говорит по-русски." --language ru --output ru.mp3
   valid_mp3 "--language ru writes a valid MP3" ru.mp3
 
@@ -142,52 +139,67 @@ else
   cp out.bin stream.mp3
   valid_mp3 "--stream stdout is a valid MP3" stream.mp3
   [ ! -s err.txt ] && ok "--stream prints nothing on stderr" || bad "--stream prints nothing on stderr"
-  no_file "--stream writes no file" tts-output-stream.mp3
-  expect "--buffered-stdout exits 0" 0 -- speak --text "Buffered output." --buffered-stdout
-  cp out.bin buffered.mp3
-  valid_mp3 "--buffered-stdout stdout is a valid MP3" buffered.mp3
 
   expect "--format wav exits 0" 0 -- speak --text "Wave file." --format wav --output w.wav
   [ "$(fmt w.wav)" = wav ] && ok "--format wav is a WAV file" || bad "--format wav is a WAV file"
 
+  # how edge-tts fails, which explain_failure relies on (live, the unknown voice takes ~5 s:
+  # edge-tts waits for Edge to close the connection)
   expect "bad voice exits 1" 1 -- speak --text hi --voice en-US-NopeNeural --output badvoice.mp3
-  err_has "bad voice message" "Error: unsupported voice 'en-US-NopeNeural'"
+  err_has "bad voice message" "Error: unsupported voice 'en-US-NopeNeural': not in the Edge TTS voice list"
   no_file "bad voice writes no file" badvoice.mp3
   expect "malformed voice exits 1" 1 -- speak --text hi --voice garbage --stream
+  err_has "malformed voice message" "not an Edge TTS voice name"
   out_empty "malformed voice writes nothing on stdout"
 
-  printf 'Speaker 1: Hello, how are you?\nSpeaker 2: I am fine, thank you.\n' > dialog.txt
-  "$BIN" speak --text-stdin --voice2 en-GB-OliverNeural --voice-prefix "Speaker 1: " --voice-prefix2 "Speaker 2: " --output dialog.mp3 < dialog.txt >out.bin 2>err.txt
-  [ $? -eq 0 ] && ok "two-voice speak exits 0" || { bad "two-voice speak exits 0"; cat err.txt; }
-  valid_mp3 "two-voice speak writes a valid MP3" dialog.mp3
-
+  # the catalog, as parsed from edge-tts's voice list
   expect "voices exits 0" 0 -- voices
-  [ "$(wc -l < out.bin)" -gt 100 ] && ok "voices lists the real catalog ($(wc -l < out.bin) rows)" || bad "voices lists the real catalog"
-  [ "$(awk -F'\t' '{print NF}' out.bin | sort -u)" = "6" ] && ok "voices rows have 6 tab-separated columns" || bad "voices rows have 6 tab-separated columns"
+  cp out.bin catalog.txt
+  [ "$(wc -l < catalog.txt)" -gt 100 ] && ok "voices lists the real catalog ($(wc -l < catalog.txt) rows)" || bad "voices lists the real catalog"
+  [ "$(awk -F'\t' '{print NF}' catalog.txt | sort -u)" = "6" ] && ok "voices rows have 6 tab-separated columns" || bad "voices rows have 6 tab-separated columns"
   expect "voices --search emma exits 0" 0 -- voices --search emma
   grep -q "^en-US-EmmaMultilingualNeural	" out.bin && ok "voices --search finds Emma" || bad "voices --search finds Emma"
-  expect "voices --gender F" 0 -- voices --gender F
-  [ "$(cut -f2 out.bin | sort -u)" = "F" ] && ok "--gender F keeps only F" || bad "--gender F keeps only F"
-  expect "voices --accent GB --gender M" 0 -- voices --accent GB --gender M
-  [ -s out.bin ] && ! cut -f3 out.bin | grep -qv -- '-GB$' && grep -q '^en-GB-OliverNeural	' out.bin && ok "--accent GB keeps region GB" || bad "--accent GB keeps region GB"
-  expect "voices --tone warm" 0 -- voices --tone warm
-  [ -s out.bin ] && ! cut -f5 out.bin | grep -qv Warm && ok "--tone warm keeps Warm voices" || bad "--tone warm keeps Warm voices"
-  expect "voices --new-picks-only" 0 -- voices --new-picks-only
-  [ -s out.bin ] && [ "$(cut -f6 out.bin | sort -u)" = "new" ] && ok "--new-picks-only keeps new picks" || bad "--new-picks-only keeps new picks"
   # every --language default voice must exist in the live catalog
-  "$BIN" voices > catalog.txt 2>err.txt
   missing=""
   for v in $(grep -o '"[a-z][a-z]-[A-Z][A-Z]-[A-Za-z]*Neural"' "$(dirname "$BIN")/text.blood" 2>/dev/null | tr -d '"' | sort -u); do
     grep -q "^$v	" catalog.txt || missing="$missing $v"
   done
   [ -z "$missing" ] && ok "every language default voice is in the catalog" || bad "language voices missing from catalog:$missing"
 
+  # concurrent edge-tts processes, joined into one playable file
   printf 'Ann: Hello Bob. This is a longer line with a few sentences, so it gets chunked.\nBob: Hi Ann! Nice to hear from you today.\n' > script.txt
   expect "synthesize-script exits 0" 0 -- synthesize-script --script script.txt --speaker Ann=default --speaker Bob=en-GB-OliverNeural --output script.mp3 --chunk-size 40 --concurrency 2
   valid_mp3 "synthesize-script writes a valid MP3" script.mp3
-  printf 'Ann: Hello Bob.\n' > one.txt
-  expect "synthesize-script single line exits 0" 0 -- synthesize-script --script one.txt --speaker Ann=default --output one.mp3
-  longer "two-speaker script is longer than a single line" script.mp3 one.mp3
+  longer "two-speaker script is longer than a single line" script.mp3 en.mp3
+}
+
+SRC=$(dirname "$BIN")
+echo "# engine: offline fake (tests/fake-venv)"
+export GOVORUN_VENV="$SRC/tests/fake-venv"
+[ -x "$GOVORUN_VENV/bin/edge-tts" ] || { echo "fake venv not found at $GOVORUN_VENV (run from the checkout)" >&2; exit 2; }
+pinned=$(sed -n 's/^edge-tts==//p' "$SRC/requirements.txt")
+recorded=$(. "$GOVORUN_VENV/../fixtures/edge-tts.env" && echo "$EDGE_TTS_VERSION")
+[ "$pinned" = "$recorded" ] && ok "fixtures recorded with the pinned edge-tts $pinned" || bad "fixtures recorded with edge-tts $recorded but requirements.txt pins $pinned: rerun tests/record.sh"
+engine_checks
+
+# fake-only: what the live service can't be made to do on demand
+export FAKE_EDGE_LOG="$WORK/edge.log"
+: > "$FAKE_EDGE_LOG"
+expect "speed and voice reach edge-tts" 0 -- speak --text "Rate check." --voice en-GB-OliverNeural --speed 150 --output r.mp3
+[ "$(cat "$FAKE_EDGE_LOG")" = "$(printf 'en-GB-OliverNeural\t+50%%\tRate check.')" ] && ok "edge-tts got --voice en-GB-OliverNeural --rate=+50%" || { bad "edge-tts arguments"; cat "$FAKE_EDGE_LOG"; }
+expect "a hung edge-tts times out" 1 -- speak --text "wait [hang]" --timeout-secs 1 --output hang.mp3
+err_is "timeout message" "Error: edge-tts timed out after 1s (voice 'en-US-EmmaMultilingualNeural'); raise --timeout-secs or try again"
+no_file "timeout writes no file" hang.mp3
+unset FAKE_EDGE_LOG
+[ -z "$(ls -A "${TMPDIR:-/tmp}" 2>/dev/null | grep '^tts-[0-9]')" ] && ok "no leftover temp dirs after engine runs" || bad "no leftover temp dirs after engine runs"
+
+if [ "${TTS_LIVE:-}" = 1 ]; then
+  echo "# engine: live Microsoft Edge TTS (TTS_LIVE=1)"
+  export GOVORUN_VENV="$SRC/.venv"
+  [ -x "$GOVORUN_VENV/bin/edge-tts" ] || { echo "real venv not found at $GOVORUN_VENV (run scripts/setup.sh)" >&2; exit 2; }
+  engine_checks
+else
+  echo "# engine: live run skipped (set TTS_LIVE=1 to also check the real Edge TTS)"
 fi
 
 echo "passed=$pass failed=$fail"
