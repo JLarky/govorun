@@ -12,6 +12,11 @@ namespace govorun
 //   [junk]     the call succeeds with data that is not MP3
 //   [boom]     the call fails with stderr "boom"
 
+/// `run_as` for a `tts` found on PATH.
+fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, Speech, Transcoder } fails { std.sys.IoError, std.Malformed } {
+    run_as(args, PROG)?
+}
+
 fn fake_catalog() -> Vec<Voice> {
     parse_catalog("en-GB-OliverNeural\tMale\ten-GB\tEnglish (United Kingdom)\tFriendly, Positive\nen-US-EmmaMultilingualNeural\tFemale\ten-US\tEnglish (United States)\tCheerful, Clear, Conversational\nru-RU-SvetlanaNeural\tFemale\tru-RU\tRussian (Russia)\tFriendly, Positive\n")
 }
@@ -330,5 +335,15 @@ test "synthesize-script --html shows the script and speakers" {
         assert page.contains("speakers Ann=$EMMA, Bob=$OLIVER · speed 100 · mp3")
         assert page.contains("<p class=\"text\">Ann: Hello.\nBob: Hi!</p>")
         assert page.contains(b64("${clip(EMMA, "+0%", "Hello.")}${clip(OLIVER, "+0%", "Hi!")}"))
+    }
+}
+
+// ---- skill ----
+
+test "tts skill prints the skill for the running binary" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Speech.Down, Transcoder.Missing } {
+        assert run_as(["skill"], "/usr/local/bin/tts")? == 0
+        assert out_text() == skill_text("/usr/local/bin/tts")
+        assert err_text() == ""
     }
 }

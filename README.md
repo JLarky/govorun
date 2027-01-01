@@ -138,6 +138,7 @@ another disk with `BLOOD_CACHE_DIR=$HOME/.cache/blood-govorun`.
 echo "Hello" | ./tts speak --text-stdin --stream > hello.mp3
 ./tts speak --text "Slow down" --speed 70 --format wav --output slow.wav
 ./tts speak --text "Hello" --html                       # writes ./tts-output.html with a player
+./tts skill > ~/.claude/skills/tts/SKILL.md             # teach coding agents to use tts
 ./tts voices --gender F --accent GB
 ./tts synthesize-script --script dialog.txt \
     --speaker Ann=default --speaker Bob=en-GB-OliverNeural --output dialog.mp3
@@ -308,6 +309,28 @@ en-US-EmmaMultilingualNeural	F	en-US	English (United States)	Cheerful, Clear, Co
 
 Repeated values of one filter are alternatives (OR); different filters combine with AND.
 
+## Agent skill (`tts skill`)
+
+`tts skill` prints an agent skill: a `SKILL.md` (YAML front matter, then Markdown) that tells a
+coding agent how to make speech with this binary and show it inline in a T3 Code thread. It
+names the binary's real path, so agents can run it even when `tts` is not on PATH. It covers:
+
+- the common commands (speak, languages, speed and formats, voices, dialogue, scripts), exit
+  codes, and that text goes to Microsoft's online service;
+- `--html`, then `html_preview` and `html_render` with the page's `path` in a full-access thread,
+  and what to do in other threads (ask for full access, pass a short page inline, or hand over
+  the file);
+- what does not work, so agents do not waste time on it (local `<audio src>` paths, `file://`,
+  audio renamed to `.png`).
+
+Install it where your agent looks for skills, for example for Claude Code:
+
+```sh
+mkdir -p ~/.claude/skills/tts && ./tts skill > ~/.claude/skills/tts/SKILL.md
+```
+
+Rerun it after moving the checkout, since the path inside changes.
+
 ## Commands and flags
 
 ```
@@ -320,6 +343,7 @@ tts <COMMAND>
 | `speak` | Synthesize text directly |
 | `synthesize-script` | Multi-speaker script file |
 | `voices` | List eligible system voices as tab-separated rows |
+| `skill` | Print an agent skill (SKILL.md) for using tts in T3 Code (govorun's own addition) |
 
 ### `speak` (also accepted at the top level)
 
@@ -366,7 +390,7 @@ tts <COMMAND>
 - **Script format and dialogue rules** (`Name: text` lines, prefix handling) are govorun's
   design. Muse's exact script grammar was not available to copy.
 - **`--concurrency`** defaults to 4 (the reference shows no default).
-- **`--html`** is govorun's own addition; the reference has no such flag.
+- **`--html`** and the **`skill`** command are govorun's own additions; the reference has neither.
 - **Top-level usage line.** Blood renders `Usage: tts [OPTIONS] [COMMAND]` on one line in
   `--help` and in flag errors. Muse shows two lines (`tts [OPTIONS]` and `tts <COMMAND>`). The
   unknown-subcommand error does print the two-line form.

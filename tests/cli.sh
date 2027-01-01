@@ -42,6 +42,9 @@ expect "speak --help exits 0" 0 -- speak --help
 grep -qx "Usage: tts speak \[OPTIONS\]" out.bin && ok "speak help names program tts" || bad "speak help names program tts"
 expect "voices -h exits 0" 0 -- voices -h
 expect "synthesize-script --help exits 0" 0 -- synthesize-script --help
+expect "skill exits 0" 0 -- skill
+head -2 out.bin | tr '\n' '|' | grep -qx -- '---|name: tts|' && ok "skill starts with SKILL.md front matter" || bad "skill starts with SKILL.md front matter"
+grep -qxF "$(realpath "$BIN")" out.bin && ok "skill names this binary's real path" || { bad "skill names this binary's real path"; grep -n '^/' out.bin; }
 
 # reference exit-code parity: validation errors exit 1 with plain messages
 expect "speed 0 exits 1" 1 -- speak --text hi --speed 0 --output x.mp3

@@ -307,3 +307,21 @@ test "the page embeds the audio and escapes the text" {
     assert page.contains("voice X · speed 100 · 6 bytes")
     assert !page.contains("http")
 }
+
+// ---- skill ----
+
+test "the skill is a SKILL.md with front matter and the binary's path" {
+    let text = skill_text("/opt/govorun/tts")
+    assert text.starts_with("---\nname: tts\ndescription: ")
+    assert text.contains("\n---\n\n# tts (govorun)\n")
+    assert text.contains("```\n/opt/govorun/tts\n```")
+    assert text.contains("tts speak --text \"...\" --html --output")
+    assert text.contains("only\nfull-access threads may pass a path")
+    assert skill_text("/my apps/tts").contains("```\n'/my apps/tts'\n```")
+}
+
+test "skill is a subcommand" {
+    assert is_subcommand("skill")
+    assert usage_code(["skill"]) == 0
+    assert usage_code(["skill", "--bogus"]) == 2
+}

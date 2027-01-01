@@ -1,0 +1,77 @@
+namespace govorun
+
+// `tts skill`: prints an agent skill (SKILL.md: YAML front matter, then Markdown) that tells a
+// coding agent how to make speech with this binary and show it inline in a T3 Code thread.
+// Install it with, for example: tts skill > ~/.claude/skills/tts/SKILL.md
+
+/// The skill text, with `program` (the path of this binary) in its commands.
+pub fn skill_text(program: str) -> str {
+    let bin = if program.contains(" ") { "'$program'" } else { program }
+    "---
+name: tts
+description: Turn text into speech with govorun's `tts` CLI (Microsoft Edge neural voices, 100+ languages) and play it inline in a T3 Code thread. Use when the user asks to say, read aloud, voice, narrate or pronounce something, wants an MP3 or audio of some text, a spoken version of a reply, or a multi-voice dialogue.
+---
+
+# tts (govorun)
+
+`tts` turns text into MP3 with Microsoft Edge's online voices, through the edge-tts package in
+govorun's venv. In the commands below, `tts` means this binary:
+
+```
+$bin
+```
+
+Use that full path if `tts` is not on PATH (or is a different program there). Run
+`tts --help` or `tts <command> --help` for every flag.
+
+## Make audio
+
+```sh
+tts speak --text \"Hello world\" --output /abs/path/hello.mp3
+tts speak --text \"Привет!\" --language ru --output ru.mp3   # language default voice
+tts speak --text \"Slower\" --speed 80 --format wav --output slow.wav   # non-MP3 needs ffmpeg
+echo \"Long text...\" | tts speak --text-stdin --output long.mp3  # long text is chunked for you
+tts voices --search emma            # find voices; also --gender F, --accent GB, --tone warm
+```
+
+- Default voice: en-US-EmmaMultilingualNeural. `--voice` takes any name from `tts voices`.
+- Two voices in one text: `--voice-prefix \"A: \" --voice2 en-GB-OliverNeural --voice-prefix2 \"B: \"`.
+- Scripts of `Name: text` lines: `tts synthesize-script --script talk.txt --speaker Ann=default --speaker Bob=en-GB-OliverNeural --output talk.mp3`.
+- Exit 0 on success. Exit 1 prints `Error: ...` (bad voice, network, engine) and writes no
+  file. Exit 2 is a usage error.
+- The text is sent to Microsoft's online service: do not voice secrets or private data without
+  the user's say-so. Needs internet access.
+
+## Show it in a T3 Code thread
+
+`--html` writes one self-contained page: an audio player with the audio embedded, plus the
+text, voice and size. It loads nothing from the network.
+
+1. `tts speak --text \"...\" --html --output /abs/path/tts.html` (also works for
+   `synthesize-script ... --html --output talk.html`).
+2. Load the render tools if they are deferred: ToolSearch `select:mcp__t3-code__html_preview,mcp__t3-code__html_render`.
+3. `html_preview` with `path` set to the page's absolute path; it returns `contentHeight`.
+4. `html_render` with the same `path`, a short `title`, and that height (about 160 for one
+   short text). The thread now shows a playable player above your reply; do not describe it.
+
+Passing `path` works only in a **full-access** thread. Elsewhere the call fails with \"only
+full-access threads may pass a path\". Then either:
+
+- ask the user to switch the thread to full access (their choice), or
+- for a short clip, pass the page itself as `html` (read the file and send its contents; the
+  limit is 512,000 characters, about 60 seconds of speech at 48 kbps), or
+- give the user the page or MP3 path to open themselves.
+
+What does not work, so do not try it: `<audio src=\"/local/path.mp3\">` or `file://` URLs (the
+page runs in a sandbox that blocks local files), and renaming audio to `.png` to get it inlined
+(T3 checks that images really are images).
+
+## Notes
+
+- A page is about a third larger than its audio (about 8 KB per second of speech). A page
+  rendered from `path` can be up to 25 MiB, about 50 minutes.
+- If `tts` reports that edge-tts is missing, run `scripts/setup.sh` in the govorun checkout, or
+  set GOVORUN_VENV to its venv.
+- Do not commit generated audio or pages unless the user asks.
+"
+}
