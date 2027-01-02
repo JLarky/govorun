@@ -1,0 +1,43 @@
+namespace govorun
+
+// `tts doctor`: what a new install needs, checked in one go. Exit 0 when speech can be made
+// (edge-tts runs); ffmpeg and the agent skill are optional and only reported.
+
+/// This build's version, as `tts --version` prints it.
+pub const VERSION: str = "0.1.0"
+
+/// The doctor's report for `program` (this binary's path) and `home`.
+pub fn doctor_report(home: str, program: str) -> (str, bool) needs { Speech, Transcoder, std.sys.Fs } {
+    let out = "tts $VERSION at $program\n"
+    let ready = true
+    let info = try Speech.describe(30)
+    match info {
+        .Ok(i) => {
+            out.push("ok    edge-tts ${i.version} at ${i.path} (found via ${i.source})\n")
+            if i.version != EDGE_TTS_PIN {
+                out.push("note  govorun is tested with edge-tts $EDGE_TTS_PIN; if speech fails, install that version\n")
+            }
+        },
+        .Err(e) => {
+            ready = false
+            out.push("FAIL  ${e.message}\n")
+        },
+    }
+    if Transcoder.available() {
+        out.push("ok    ffmpeg found: every --format works\n")
+    } else {
+        out.push("note  ffmpeg not found: only --format mp3 works (install ffmpeg for wav, ogg, opus, flac, aac, m4a)\n")
+    }
+    let text = skill_text(program)
+    for t in skill_targets("all", home) ?? [] {
+        let current = std.sys.Fs.read_text(t.path) ?? ""
+        if current.is_empty() {
+            out.push("note  agent skill for ${t.agent} not installed (tts skill --install ${t.agent})\n")
+        } else if current == text {
+            out.push("ok    agent skill for ${t.agent} is up to date: ${t.path}\n")
+        } else {
+            out.push("note  agent skill for ${t.agent} is outdated (rerun tts skill --install ${t.agent}): ${t.path}\n")
+        }
+    }
+    (out, ready)
+}

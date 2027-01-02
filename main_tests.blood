@@ -433,3 +433,27 @@ test "skill is a subcommand" {
     assert usage_code(["skill"]) == 0
     assert usage_code(["skill", "--bogus"]) == 2
 }
+
+// ---- finding edge-tts ----
+
+test "the interpreter on a script's #! line" {
+    assert shebang_interpreter("#!/home/u/.local/share/uv/tools/edge-tts/bin/python\nimport sys\n") == .Some("/home/u/.local/share/uv/tools/edge-tts/bin/python")
+    assert shebang_interpreter("#!/usr/bin/env python3\n") == .Some("python3")
+    assert shebang_interpreter("#! /opt/py/bin/python3 -I\n") == .Some("/opt/py/bin/python3")
+    assert shebang_interpreter("#!/bin/sh\n'''exec' /very/long/venv/bin/python3 \"$$0\" \"$$@\"\n' '''\n") == .Some("/very/long/venv/bin/python3")
+    assert shebang_interpreter("#!/bin/sh\n'''exec' \"/with space/bin/python\" \"$$0\" \"$$@\"\n") == .Some("/with space/bin/python")
+    assert shebang_interpreter("#!/bin/sh\necho hi\n") == .Some("/bin/sh")
+    assert shebang_interpreter("\x7fELF") == .None
+    assert shebang_interpreter("") == .None
+}
+
+test "version and doctor are wired into the CLI" {
+    assert is_subcommand("doctor")
+    assert usage_code(["doctor"]) == 0
+    assert usage_code(["skill", "--install", "claude"]) == 0
+    let v = match try cli.parse_versioned<Tts>(PROG, VERSION, ["--version"]) {
+        .Ok(_) => 99,
+        .Err(u) => u.code,
+    }
+    assert v == 0
+}

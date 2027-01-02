@@ -45,6 +45,12 @@ expect "synthesize-script --help exits 0" 0 -- synthesize-script --help
 expect "skill exits 0" 0 -- skill
 head -2 out.bin | tr '\n' '|' | grep -qx -- '---|name: tts|' && ok "skill starts with SKILL.md front matter" || bad "skill starts with SKILL.md front matter"
 grep -qxF "$(realpath "$BIN")" out.bin && ok "skill names this binary's real path" || { bad "skill names this binary's real path"; grep -n '^/' out.bin; }
+expect "--version exits 0" 0 -- --version
+[ "$(cat out.bin)" = "tts $(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' "$(dirname "$BIN")/doctor.blood")" ] && ok "--version prints tts and the version" || { bad "--version prints tts and the version"; cat out.bin; }
+mkdir -p "$WORK/home"
+HOME="$WORK/home" "$BIN" skill --install all </dev/null >out.bin 2>err.txt
+[ $? -eq 0 ] && cmp -s "$WORK/home/.claude/skills/tts/SKILL.md" "$WORK/home/.codex/skills/tts/SKILL.md" && "$BIN" skill | cmp -s - "$WORK/home/.claude/skills/tts/SKILL.md" \
+  && ok "skill --install all writes the skill for Claude Code and Codex" || { bad "skill --install all writes the skill for Claude Code and Codex"; cat out.bin err.txt; }
 
 # reference exit-code parity: validation errors exit 1 with plain messages
 expect "speed 0 exits 1" 1 -- speak --text hi --speed 0 --output x.mp3
@@ -209,6 +215,20 @@ expect "a hung edge-tts times out" 1 -- speak --text "wait [hang]" --timeout-sec
 err_is "timeout message" "Error: edge-tts timed out after 1s (voice 'en-US-EmmaMultilingualNeural'); raise --timeout-secs or try again"
 no_file "timeout writes no file" hang.mp3
 unset FAKE_EDGE_LOG
+# installed layout: a copied binary with no .venv beside it finds edge-tts on PATH
+mkdir -p "$WORK/app" && cp "$BIN" "$WORK/app/tts"
+(unset GOVORUN_VENV; PATH="$SRC/tests/fake-venv/bin:$PATH" HOME="$WORK/home" "$WORK/app/tts" doctor </dev/null >out.bin 2>err.txt)
+grep -q "^note  agent skill for claude is outdated (rerun tts skill --install claude)" out.bin \
+  && ok "doctor notices a skill installed for another path" || { bad "doctor notices a skill installed for another path"; cat out.bin; }
+HOME="$WORK/home" "$WORK/app/tts" skill --install claude >/dev/null
+(unset GOVORUN_VENV; PATH="$SRC/tests/fake-venv/bin:$PATH" HOME="$WORK/home" "$WORK/app/tts" doctor </dev/null >out.bin 2>err.txt)
+[ $? -eq 0 ] && grep -q "^ok    edge-tts .* (found via PATH)$" out.bin && grep -q "^ok    agent skill for claude is up to date" out.bin \
+  && ok "doctor finds edge-tts on PATH and the installed skill" || { bad "doctor finds edge-tts on PATH and the installed skill"; cat out.bin err.txt; }
+(unset GOVORUN_VENV; PATH="$SRC/tests/fake-venv/bin:$PATH" "$WORK/app/tts" voices </dev/null >out.bin 2>err.txt)
+[ $? -eq 0 ] && [ "$(wc -l < out.bin)" -gt 100 ] && ok "voices works with edge-tts from PATH" || { bad "voices works with edge-tts from PATH"; cat err.txt; }
+(unset GOVORUN_VENV; PATH=/usr/bin:/bin HOME="$WORK/home" "$WORK/app/tts" doctor </dev/null >out.bin 2>err.txt)
+[ $? -eq 1 ] && grep -q "^FAIL  edge-tts not found" out.bin && grep -q "uv tool install edge-tts==" out.bin \
+  && ok "doctor fails and says how to install edge-tts when it is missing" || { bad "doctor fails and says how to install edge-tts when it is missing"; cat out.bin; }
 [ -z "$(ls -A "${TMPDIR:-/tmp}" 2>/dev/null | grep '^tts-[0-9]')" ] && ok "no leftover temp dirs after engine runs" || bad "no leftover temp dirs after engine runs"
 
 if [ "${TTS_LIVE:-}" = 1 ]; then

@@ -32,7 +32,12 @@ pub service Speech default Speech.Edge {
     fn synthesize(jobs: Vec<Job>, rate: str, width: u64, timeout_secs: u64) -> Vec<Clip> fails { EngineError, JobFailure };
     /// MP3 for each job written straight to stdout, one job after another.
     fn stream(jobs: Vec<Job>, rate: str, timeout_secs: u64) fails { EngineError, JobFailure };
+    /// Which engine would run, for `tts doctor`.
+    fn describe(timeout_secs: u64) -> EngineInfo fails { EngineError };
 }
+
+/// What `tts doctor` reports about the engine.
+pub struct EngineInfo { path: str, source: str, version: str }
 
 /// MP3 to other audio formats.
 pub service Transcoder default Transcoder.Ffmpeg {
@@ -60,6 +65,25 @@ pub layer Speech.Edge: Speech needs { std.sys.Env, std.sys.Process, std.sys.Fs }
         defer drop_dir(dir)
         edge_stream(e, jobs, rate, timeout_secs, dir)?
     }
+    fn describe(timeout_secs: u64) -> EngineInfo fails { EngineError } {
+        let e = find_engine()?
+        EngineInfo { path: e.edge_tts.clone(), source: e.source.clone(), version: edge_version(e, timeout_secs)? }
+    }
+}
+
+/// The version `edge-tts --version` prints (`edge-tts 7.4.3` gives `7.4.3`).
+fn edge_version(e: Engine, timeout_secs: u64) -> str needs { std.sys.Process } fails { EngineError } {
+    let cmd = std.sys.command(e.edge_tts)
+    cmd.args = ["--version"]
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = timeout_secs * 1_000_000_000
+    let out = run_captured(cmd, "edge-tts --version")?
+    if out.timed_out || !ok_exit(out.status) {
+        fail EngineError { message: "edge-tts at ${e.edge_tts} does not run: ${last_line(out.stderr)}" }
+    }
+    let words = last_line(out.stdout).split(" ")
+    words[words.len() - 1].clone()
 }
 
 /// Conversion through `ffmpeg` on PATH.
@@ -72,25 +96,74 @@ pub layer Transcoder.Ffmpeg: Transcoder needs { std.sys.Env, std.sys.Process, st
     }
 }
 
-/// Paths of the venv programs `Speech.Edge` runs.
-pub struct Engine { edge_tts: str, python: str }
+/// Paths of the programs `Speech.Edge` runs, and where they were found.
+pub struct Engine { edge_tts: str, python: str, source: str }
 
-/// The venv: `$GOVORUN_VENV`, else `.venv` beside the running `tts` binary.
+/// The edge-tts version govorun is tested against (requirements.txt pins the same).
+pub const EDGE_TTS_PIN: str = "7.4.3"
+
+/// How to get edge-tts, for error messages and `tts doctor`.
+pub const EDGE_TTS_HINT: str = "install it with `uv tool install edge-tts==7.4.3` (or `pipx install edge-tts==7.4.3`), run scripts/setup.sh in a govorun checkout, or set GOVORUN_VENV to a venv that has it"
+
+/// The Python a console script runs under: the interpreter on its `#!` line
+/// (`#!/usr/bin/env python3` gives `python3`), or, for the `#!/bin/sh` launcher pip writes when
+/// that path is too long for a `#!` line, the program its `'''exec' <python> "$$0"` line runs.
+pub fn shebang_interpreter(script: str) -> Option<str> {
+    let lines = script.lines()
+    if lines.is_empty() || !lines[0].starts_with("#!") { return .None }
+    let words = lines[0][2..lines[0].len()].trim().split(" ").filter { w => !w.is_empty() }
+    if words.is_empty() { return .None }
+    let first = std.path.file_name(words[0]) ?? ""
+    if first == "env" && words.len() > 1 { return .Some(words[1].clone()) }
+    if first == "sh" && lines.len() > 1 && lines[1].starts_with("'''exec' ") {
+        let rest = lines[1][9..lines[1].len()].trim()
+        let quoted = rest.starts_with("\"") || rest.starts_with("'")
+        let body = if quoted { rest[1..rest.len()] } else { rest }
+        let stop = if quoted { rest[0..1] } else { " " }
+        let end = body.find(stop) ?? body.len()
+        return if end == 0 { .None } else { .Some(body[0..end].clone()) }
+    }
+    .Some(words[0].clone())
+}
+
+/// `name` in the first directory of `path_var` (a `$PATH` value) that has it.
+fn on_path(name: str, path_var: str) -> Option<str> needs { std.sys.Fs } {
+    for dir in path_var.split(":") {
+        if dir.is_empty() { continue }
+        let candidate = std.path.join(dir, name)
+        if std.sys.Fs.exists(candidate) ?? false { return .Some(candidate) }
+    }
+    .None
+}
+
+/// Where edge-tts is, in order:
+/// 1. `$GOVORUN_VENV/bin/edge-tts` when GOVORUN_VENV is set;
+/// 2. `.venv/bin/edge-tts` beside the running `tts` binary (scripts/setup.sh);
+/// 3. `edge-tts` on PATH (uv tool install / pipx). Its Python, used for the voice catalog, is the
+///    one its `#!` line names, else `python` beside it.
 fn find_engine() -> Engine needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { EngineError } {
-    let venv = if std.sys.Env.var("GOVORUN_VENV") is .Some(v) {
-        v.clone()
-    } else {
-        let exe = std.sys.Process.self_path() ?? ""
-        let dir = std.path.parent(exe) ?? "."
-        std.path.join(dir, ".venv")
+    if std.sys.Env.var("GOVORUN_VENV") is .Some(v) {
+        let edge = std.path.join(v, "bin/edge-tts")
+        if !(std.sys.Fs.exists(edge) ?? false) {
+            fail EngineError { message: "edge-tts not found at $edge (from GOVORUN_VENV); $EDGE_TTS_HINT" }
+        }
+        return Engine { edge_tts: edge, python: std.path.join(v, "bin/python"), source: "GOVORUN_VENV" }
     }
-    let edge = std.path.join(venv, "bin/edge-tts")
-    let py = std.path.join(venv, "bin/python")
-    let found = std.sys.Fs.exists(edge) ?? false
-    if !found {
-        fail EngineError { message: "edge-tts not found at $edge; run scripts/setup.sh in the govorun checkout (or set GOVORUN_VENV to its venv)" }
+    let exe = std.sys.Process.self_path() ?? ""
+    let venv = std.path.join(std.path.parent(exe) ?? ".", ".venv")
+    let local = std.path.join(venv, "bin/edge-tts")
+    if std.sys.Fs.exists(local) ?? false {
+        return Engine { edge_tts: local, python: std.path.join(venv, "bin/python"), source: ".venv beside tts" }
     }
-    Engine { edge_tts: edge, python: py }
+    let found = on_path("edge-tts", std.sys.Env.var("PATH") ?? "") ?? ""
+    if found.is_empty() {
+        fail EngineError { message: "edge-tts not found (looked in GOVORUN_VENV, $local and PATH); $EDGE_TTS_HINT" }
+    }
+    let script = std.sys.Fs.read_text(found) ?? ""
+    let beside = std.path.join(std.path.parent(found) ?? ".", "python")
+    let named = shebang_interpreter(script) ?? ""
+    let py = if (std.path.file_name(named) ?? "").starts_with("python") { named } else { beside }
+    Engine { edge_tts: found, python: if py.contains("/") { py } else { on_path(py, std.sys.Env.var("PATH") ?? "") ?? beside }, source: "PATH" }
 }
 
 fn last_line(text: str) -> str {
