@@ -103,8 +103,42 @@ Always use `--html` for this. A hand-written page with `<audio src=\"/local/path
 
 ## Notes
 
-- If `tts` reports that edge-tts is missing, run `scripts/setup.sh` in the govorun checkout, or
-  set GOVORUN_VENV to its venv.
+- If something fails before any audio is made, run `tts doctor`: it checks edge-tts, ffmpeg and
+  this skill, and says how to fix each (edge-tts: `uv tool install edge-tts==7.4.3`).
 - Do not commit generated audio or pages unless the user asks.
 "
+}
+
+/// One place an agent looks for a user-level skill.
+pub struct SkillTarget { agent: str, path: str }
+
+/// Where `tts skill --install AGENT` writes: Claude Code reads ~/.claude/skills/<name>/SKILL.md,
+/// Codex ~/.codex/skills/<name>/SKILL.md. `.None` for an unknown agent.
+pub fn skill_targets(agent: str, home: str) -> Option<Vec<SkillTarget>> {
+    let claude = SkillTarget { agent: "claude", path: std.path.join(home, ".claude/skills/tts/SKILL.md") }
+    let codex = SkillTarget { agent: "codex", path: std.path.join(home, ".codex/skills/tts/SKILL.md") }
+    match agent {
+        "claude" => .Some([claude]),
+        "codex" => .Some([codex]),
+        "all" => .Some([claude, codex]),
+        _ => .None,
+    }
+}
+
+/// `tts skill --install AGENT`: writes the skill for `program` where the agent finds it.
+pub fn install_skill(agent: str, home: str, program: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let targets = skill_targets(agent, home) ?? return fail_msg("--install takes claude, codex or all (got '$agent')")
+    if home.is_empty() { return fail_msg("HOME is not set, so there is nowhere to install the skill") }
+    let text = skill_text(program)
+    for t in targets {
+        let dir = std.path.parent(t.path) ?? home
+        std.sys.Fs.make_dir_all(dir) catch {
+            std.sys.IoError { kind, .. } => return fail_msg("could not create $dir: ${std.text.show(kind)}"),
+        }
+        std.sys.write_text(t.path, text) catch {
+            std.sys.IoError { kind, .. } => return fail_msg("could not write ${t.path}: ${std.text.show(kind)}"),
+        }
+        std.sys.Stdio.write_out(std.bytes.of_str("installed the tts skill for ${t.agent}: ${t.path}\n"))?
+    }
+    0
 }

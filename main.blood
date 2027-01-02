@@ -14,6 +14,8 @@ pub enum Tts {
     Voices(VoicesArgs),
     /// Print an agent skill (SKILL.md) for using tts in T3 Code
     Skill(SkillArgs),
+    /// Check that tts can run: edge-tts, ffmpeg and the agent skill
+    Doctor(DoctorArgs),
 }
 
 @derive(cli.Command)
@@ -86,8 +88,15 @@ pub struct ScriptArgs {
     html: bool,
 }
 
+@derive(cli.Command)
+pub struct SkillArgs {
+    /// Write the skill where an agent finds it instead of printing it: claude, codex or all
+    @cli.Command(value_name: "AGENT")
+    install: Option<str>,
+}
+
 @derive(Copy, cli.Command)
-pub struct SkillArgs {}
+pub struct DoctorArgs {}
 
 @derive(cli.Command)
 pub struct VoicesArgs {
@@ -140,7 +149,7 @@ pub const PROG: str = "tts"
 /// Whether `word` names a subcommand (for the unrecognized-subcommand check).
 pub fn is_subcommand(word: str) -> bool {
     match word {
-        "speak" | "synthesize-script" | "voices" | "skill" => true,
+        "speak" | "synthesize-script" | "voices" | "skill" | "doctor" => true,
         _ => false,
     }
 }
@@ -383,13 +392,14 @@ pub fn voices(a: VoicesArgs) -> u8 needs { Speech, std.sys.Stdio } fails { std.s
 /// The live program: `Speech.Edge` and `Transcoder.Ffmpeg` (the services' default layers).
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, Speech, Transcoder } fails { std.sys.IoError, std.Malformed } {
     let program = std.sys.Process.self_path() ?? PROG
-    run_as(std.os.args(), program)?
+    run_as(std.os.args(), program, std.sys.Env.var("HOME") ?? "")?
 }
 
 /// Runs `tts` with `args` (argv without the program name). `program` is how `tts skill` tells
-/// agents to run this binary. The name in help and errors is fixed by the `Tts` header, not the
-/// executable's file name.
-pub fn run_as(args: Vec<str>, program: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, Speech, Transcoder } fails { std.sys.IoError, std.Malformed } {
+/// agents to run this binary; `home` is where `skill --install` and `doctor` look for agents'
+/// skill folders. The name in help and errors is fixed by the `Tts` header, not the executable's
+/// file name.
+pub fn run_as(args: Vec<str>, program: str, home: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, Speech, Transcoder } fails { std.sys.IoError, std.Malformed } {
     if args.len() > 0 {
         let first = args[0].clone()
         if !first.starts_with("-") && !is_subcommand(first) {
@@ -397,7 +407,7 @@ pub fn run_as(args: Vec<str>, program: str) -> u8 needs { std.sys.Stdio, std.sys
             return 2
         }
     }
-    let t = match try cli.parse<Tts>(args) {
+    let t = match try cli.parse_versioned<Tts>(PROG, "$PROG $VERSION", args) {
         .Ok(t) => t,
         .Err(u) => return cli.report(u),
     }
@@ -406,9 +416,15 @@ pub fn run_as(args: Vec<str>, program: str) -> u8 needs { std.sys.Stdio, std.sys
         .Speak(a) => speak(a)?,
         .SynthesizeScript(a) => synthesize_script(a),
         .Voices(a) => voices(a)?,
-        .Skill(_) => {
+        .Skill(a) => {
+            if a.install is .Some(agent) { return install_skill(agent, home, program)? }
             std.sys.Stdio.write_out(skill_text(program))?
             0
+        },
+        .Doctor(_) => {
+            let (report, ready) = doctor_report(home, program)
+            std.sys.Stdio.write_out(std.bytes.of_str(report))?
+            if ready { 0 } else { 1 }
         },
     }
 }

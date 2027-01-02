@@ -9,6 +9,54 @@ Speech comes from **Microsoft Edge's online neural voices**, through the Python
 [JLarky/python-tts](https://github.com/JLarky/python-tts), a personal-use wrapper around
 edge-tts. No API keys are needed.
 
+## Install
+
+Linux (x86_64, arm64) and macOS (Apple silicon):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/JLarky/govorun/master/install.sh | sh
+```
+
+[`install.sh`](install.sh) is short; read it first if you like. It:
+
+1. downloads the `tts` binary for your platform from the latest
+   [release](https://github.com/JLarky/govorun/releases), checks it against the release's
+   `SHA256SUMS`, and puts it in `~/.local/bin` (no sudo);
+2. installs edge-tts 7.4.3 with `uv tool install`, else `pipx`, else a venv in
+   `~/.local/share/govorun` (Python 3.9+ needed for that one), unless a 7.4 release is already on
+   PATH;
+3. installs the agent skill for Claude Code and/or Codex if their folders exist
+   (`~/.claude`, `~/.codex`);
+4. runs `tts doctor`.
+
+Settings: `TTS_VERSION=v0.1.0` pins a release, `TTS_BIN_DIR` changes the install folder,
+`TTS_SKILL=all|claude|codex|none` picks agents. Rerunning updates everything in place.
+Optional: `ffmpeg` for formats other than MP3.
+
+By hand: download `tts-<os>-<arch>` and `SHA256SUMS` from the release, verify, `chmod +x`,
+put it on PATH as `tts`; then `uv tool install edge-tts==7.4.3` (or `pipx install
+edge-tts==7.4.3`), and `tts skill --install all`. Check with `tts doctor`.
+
+Uninstall: `rm -r ~/.local/bin/tts ~/.claude/skills/tts ~/.codex/skills/tts`, then remove
+edge-tts the way it was installed (`uv tool uninstall edge-tts`, `pipx uninstall edge-tts`, or
+`rm -r ~/.local/share/govorun ~/.local/bin/edge-tts`).
+
+## Use it in T3 Code
+
+1. Install (above). The installer adds the skill; after moving `tts`, run
+   `tts skill --install all` again, because the skill names the binary's path.
+2. Use a **full-access** thread. Agents render the player by passing the page's file path to
+   T3's `html_render`, which only full-access threads allow. In other threads the agent can still
+   make audio and gives you the file path (or, in some harnesses, renders short clips inline).
+3. Ask in plain words: "read this paragraph aloud", "make an MP3 of my reply", "a two-voice
+   dialogue of this in German". The agent makes the audio with `tts ... --html` and the thread
+   shows a player: play/pause, speed, download, a strip of text that follows along, and a
+   **Show text** button with the whole text (click a sentence to jump there).
+4. The text goes to Microsoft's online TTS service. Don't voice anything you wouldn't send there.
+
+If the agent says `tts` fails, run `tts doctor` yourself: it checks edge-tts, ffmpeg and the
+installed skill, and says how to fix each.
+
 ## Engine choice
 
 - **Why Edge TTS:** good neural voices in 100+ locales (Russian included), free, no account or
@@ -47,8 +95,9 @@ export PATH="$HOME/.blood/bin:$PATH"
 blood --version
 ```
 
-## Setup (engine)
+## Setup from a checkout (engine)
 
+For development; users can install with `install.sh` instead (see [Install](#install)).
 Requirements: Python 3.9+ with `venv` (Debian/Ubuntu: `sudo apt install python3-venv`).
 Install `ffmpeg` too if you want formats other than MP3. The tests need ffmpeg (the fake
 edge-tts makes its audio with it, and the checks use `ffprobe`) but not the venv, unless you run
@@ -59,9 +108,14 @@ scripts/setup.sh          # creates ./.venv and installs requirements.txt
 ```
 
 `requirements.txt` pins **edge-tts 7.4.3** and its dependencies to exact versions. The `tts`
-binary looks for the venv at `.venv` **next to the binary itself** (it resolves its own path),
-so run it from the checkout or symlink it. To use a venv somewhere else, pass the directory to
-`scripts/setup.sh DIR` and set `GOVORUN_VENV=DIR` when running `tts`.
+binary looks for edge-tts in this order:
+
+1. `$GOVORUN_VENV/bin/edge-tts`, when `GOVORUN_VENV` is set (`scripts/setup.sh DIR` makes one);
+2. `.venv/bin/edge-tts` **next to the binary itself** (it resolves its own path): the checkout's;
+3. `edge-tts` on PATH, as `uv tool install` or `pipx` put it. The voice list runs edge-tts's
+   own Python, read from the script's `#!` line (or pip's `#!/bin/sh` launcher for long paths).
+
+`tts doctor` shows which one it found.
 
 ## Build and run
 
@@ -343,13 +397,25 @@ names the binary's real path, so agents can run it even when `tts` is not on PAT
 The text was tested cold by agents on other models (Codex `gpt-6.2-sol`, Gemini Neon), who
 learned the tool only from `tts skill` and `--help`.
 
-Install it where your agent looks for skills, for example for Claude Code:
+Install it where agents look for skills:
 
 ```sh
-mkdir -p ~/.claude/skills/tts && ./tts skill > ~/.claude/skills/tts/SKILL.md
+tts skill --install claude   # ~/.claude/skills/tts/SKILL.md (Claude Code)
+tts skill --install codex    # ~/.codex/skills/tts/SKILL.md (Codex)
+tts skill --install all      # both
 ```
 
-Rerun it after moving the checkout, since the path inside changes.
+Rerun it after moving the binary, since the path inside changes; `tts doctor` reports an
+installed skill that no longer matches. `tts skill` without `--install` prints the text.
+
+## Releases
+
+[`.github/workflows/release.yml`](.github/workflows/release.yml) builds `tts` on each platform
+Blood ships a compiler for (Linux x86_64 and arm64 on Ubuntu 22.04, macOS arm64), runs `blood
+test` and `tests/cli.sh` there, and on a `vX.Y.Z` tag publishes `tts-<os>-<arch>`,
+`SHA256SUMS` and `install.sh` as a GitHub Release. Bump `VERSION` in `doctor.blood` (and
+`package.blood`) first. The Linux binaries need only glibc (2.34+ for a build on this VPS; the
+Ubuntu 22.04 builds keep it at or below 2.35).
 
 ## Commands and flags
 
@@ -363,7 +429,10 @@ tts <COMMAND>
 | `speak` | Synthesize text directly |
 | `synthesize-script` | Multi-speaker script file |
 | `voices` | List eligible system voices as tab-separated rows |
-| `skill` | Print an agent skill (SKILL.md) for using tts in T3 Code (govorun's own addition) |
+| `skill` | Print an agent skill (SKILL.md) for using tts in T3 Code; `--install claude\|codex\|all` writes it (govorun's own addition) |
+| `doctor` | Check edge-tts, ffmpeg and the installed skill (govorun's own addition) |
+
+`tts --version` prints the version.
 
 ### `speak` (also accepted at the top level)
 
@@ -410,7 +479,7 @@ tts <COMMAND>
 - **Script format and dialogue rules** (`Name: text` lines, prefix handling) are govorun's
   design. Muse's exact script grammar was not available to copy.
 - **`--concurrency`** defaults to 4 (the reference shows no default).
-- **`--html`** and the **`skill`** command are govorun's own additions; the reference has neither.
+- **`--html`**, **`--version`** and the **`skill`** and **`doctor`** commands are govorun's own additions; the reference has none of them.
 - **Top-level usage line.** Blood renders `Usage: tts [OPTIONS] [COMMAND]` on one line in
   `--help` and in flag errors. Muse shows two lines (`tts [OPTIONS]` and `tts <COMMAND>`). The
   unknown-subcommand error does print the two-line form.

@@ -16,7 +16,7 @@ namespace govorun
 
 /// `run_as` for a `tts` found on PATH.
 fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, Speech, Transcoder } fails { std.sys.IoError, std.Malformed } {
-    run_as(args, PROG)?
+    run_as(args, PROG, "/home/t")?
 }
 
 fn fake_catalog() -> Vec<Voice> {
@@ -51,6 +51,9 @@ fn fake_cues(text: str) -> Vec<Cue> {
 
 layer Speech.Fake: Speech needs { std.sys.Stdio } {
     fn catalog(timeout_secs: u64) -> Vec<Voice> fails { EngineError } { fake_catalog() }
+    fn describe(timeout_secs: u64) -> EngineInfo fails { EngineError } {
+        EngineInfo { path: "/home/t/.local/bin/edge-tts", source: "PATH", version: EDGE_TTS_PIN }
+    }
     fn synthesize(jobs: Vec<Job>, rate: str, width: u64, timeout_secs: u64) -> Vec<Clip> fails { EngineError, JobFailure } {
         let clips: Vec<Clip> = []
         for i in 0..jobs.len() { clips.push(Clip { audio: fake_clip(i, jobs[i], rate)?, cues: fake_cues(jobs[i].text) }) }
@@ -69,6 +72,7 @@ layer Speech.Fake: Speech needs { std.sys.Stdio } {
 /// Edge TTS unreachable: every call fails before any audio.
 layer Speech.Down: Speech {
     fn catalog(timeout_secs: u64) -> Vec<Voice> fails { EngineError } { fail EngineError { message: "could not list Edge voices: network is down" } }
+    fn describe(timeout_secs: u64) -> EngineInfo fails { EngineError } { fail EngineError { message: "edge-tts not found (looked in GOVORUN_VENV, /x/.venv/bin/edge-tts and PATH); install it" } }
     fn synthesize(jobs: Vec<Job>, rate: str, width: u64, timeout_secs: u64) -> Vec<Clip> fails { EngineError, JobFailure } {
         fail JobFailure { index: 0, detail: "aiohttp.client_exceptions.ClientConnectorError: network is down", timed_out: false }
     }
@@ -371,8 +375,54 @@ test "synthesize-script --html shows the script and speakers" {
 
 test "tts skill prints the skill for the running binary" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture, Speech.Down, Transcoder.Missing } {
-        assert run_as(["skill"], "/usr/local/bin/tts")? == 0
+        assert run_as(["skill"], "/usr/local/bin/tts", "/home/t")? == 0
         assert out_text() == skill_text("/usr/local/bin/tts")
         assert err_text() == ""
+    }
+}
+
+// ---- skill --install and doctor ----
+
+test "skill --install writes the skill where each agent looks" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Speech.Fake, Transcoder.Fake } {
+        assert run_as(["skill", "--install", "all"], "/opt/tts", "/home/t")? == 0
+        assert file_text("/home/t/.claude/skills/tts/SKILL.md") == skill_text("/opt/tts")
+        assert file_text("/home/t/.codex/skills/tts/SKILL.md") == skill_text("/opt/tts")
+        assert out_text() == "installed the tts skill for claude: /home/t/.claude/skills/tts/SKILL.md\ninstalled the tts skill for codex: /home/t/.codex/skills/tts/SKILL.md\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_as(["skill", "--install", "claude"], "/opt/tts", "/home/u")? == 0
+        assert has_file("/home/u/.claude/skills/tts/SKILL.md") && !has_file("/home/u/.codex/skills/tts/SKILL.md")
+    }
+}
+
+test "skill --install rejects unknown agents and a missing HOME" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Speech.Fake, Transcoder.Fake } {
+        assert run_as(["skill", "--install", "vim"], "/opt/tts", "/home/t")? == 1
+        assert err_text() == "Error: --install takes claude, codex or all (got 'vim')\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_as(["skill", "--install", "claude"], "/opt/tts", "")? == 1
+        assert err_text().contains("HOME is not set")
+    }
+}
+
+test "doctor reports engine, ffmpeg and skills, and passes when edge-tts runs" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Speech.Fake, Transcoder.Missing } {
+        std.sys.Fs.make_dir_all("/home/t/.claude/skills/tts")?
+        std.sys.write_text("/home/t/.claude/skills/tts/SKILL.md", skill_text("/old/tts"))?
+        assert run_as(["doctor"], "/opt/tts", "/home/t")? == 0
+        let r = out_text()
+        assert r.starts_with("tts $VERSION at /opt/tts\n")
+        assert r.contains("ok    edge-tts $EDGE_TTS_PIN at /home/t/.local/bin/edge-tts (found via PATH)\n")
+        assert r.contains("note  ffmpeg not found: only --format mp3 works")
+        assert r.contains("note  agent skill for claude is outdated (rerun tts skill --install claude)")
+        assert r.contains("note  agent skill for codex not installed (tts skill --install codex)")
+    }
+}
+
+test "doctor fails without edge-tts" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Speech.Down, Transcoder.Fake } {
+        assert run_as(["doctor"], "/opt/tts", "/home/t")? == 1
+        assert out_text().contains("FAIL  edge-tts not found")
+        assert out_text().contains("ok    ffmpeg found")
     }
 }

@@ -22,6 +22,7 @@ while [ "$#" -gt 0 ]; do
     --write-media) media=$2; shift 2 ;;
     --write-subtitles) subs=$2; shift 2 ;;
     --no-progress) shift ;;
+    --version) echo "edge-tts $EDGE_TTS_VERSION"; exit 0 ;;
     *) echo "fake edge-tts: unsupported argument '$1'" >&2; exit 2 ;;
   esac
 done
