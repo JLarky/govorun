@@ -1,11 +1,13 @@
 # Builds tts for each platform Blood releases a compiler for, runs the offline tests there, and
-# attaches the binaries plus SHA256SUMS to a GitHub Release. Push a tag `vX.Y.Z` to publish;
-# run it by hand (workflow_dispatch) to get the binaries as workflow artifacts only.
+# attaches the binaries plus SHA256SUMS to a GitHub Release. Push a tag `vX.Y.Z` to publish.
+# Pull requests and manual runs (workflow_dispatch) only build and test, keeping the binaries as
+# workflow artifacts.
 name: release
 
 on:
   push:
     tags: ["v*"]
+  pull_request:
   workflow_dispatch:
 
 permissions:
